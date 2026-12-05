@@ -72,7 +72,7 @@ jobs:
             tar -C "$STAGE" -czf "dist/macos/DBSutra-${DBSUTRA_VERSION}-${t}.tar.gz" dbsutra README.md LICENSE
             rm -rf "$STAGE"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dbsutra-macos-universal
           path: |
@@ -133,7 +133,7 @@ jobs:
               & $makensis "/DTARGET_EXE=..\..\$targetDir\dbsutra.exe" "/DOUT_FILE=..\..\dist\windows\DBSutra-$ver-$fileArch-setup.exe" "/DVERSION=$ver" packaging\windows\nsis\installer.nsi
             }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dbsutra-windows-${{ matrix.file_arch }}
           path: |
@@ -195,7 +195,7 @@ jobs:
           cp README.md LICENSE "$STAGE/"
           tar -C "$STAGE" -czf "dist/linux/DBSutra-${DBSUTRA_VERSION}-${{ matrix.target }}.tar.gz" dbsutra README.md LICENSE
           rm -rf "$STAGE"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dbsutra-linux-${{ matrix.file_arch }}
           path: |
