@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>DBSutra</string>
+    <key>CFBundleExecutable</key>
+    <string>dbsutra</string>
+    <key>CFBundleIconFile</key>
+    <string>DBSutra.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.dbsutra.DBSutra</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DBSutra</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSRequiresAquaSystemAppearance</key>
+    <false/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>SQL Script</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>sql</string>
+            </array>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>SQLite / DuckDB Database</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>db</string>
+                <string>sqlite</string>
+                <string>sqlite3</string>
+                <string>duckdb</string>
+            </array>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Owner</string>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>Database Connection URI</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>postgres</string>
+                <string>postgresql</string>
+                <string>mysql</string>
+                <string>mariadb</string>
+                <string>mongodb</string>
+                <string>redis</string>
+                <string>valkey</string>
+                <string>clickhouse</string>
+                <string>libsql</string>
+                <string>sqlserver</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

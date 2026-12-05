@@ -1,0 +1,43 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+*.pdb
+
+# Release & packaging staging artifacts
+dist/
+packaging/assets/*.png
+
+# Local test databases & configs
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Editor / IDE & OS metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+.cursor/
+
+# Logs & temporary files
+*.log
+logs/
+tmp/
+temp/
+.tmp/

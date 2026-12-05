@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest an improvement, database driver, or workflow feature for DBSutra
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Description
+      placeholder: Describe what you would like DBSutra to support.
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Problem & Use Case
+      placeholder: Explain what workflow this improves or unlocks.
+    validations:
+      required: true

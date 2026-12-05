@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a crash, rendering glitch, or driver bug in DBSutra
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue in DBSutra! Please share details to help reproduce it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: DBSutra Version
+      placeholder: e.g. v0.1.0-beta.1
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Windows (ARM64)
+        - Linux (x86_64)
+        - Linux (ARM64)
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: Database Engine (if applicable)
+      placeholder: e.g. PostgreSQL 16, MySQL 8.4, SQLite, MongoDB
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: 1. Open table...\n2. Press...\n3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

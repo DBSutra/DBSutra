@@ -1,0 +1,15 @@
+[package]
+name = "dbsutra-ui-assets"
+description = "Bundled SVG icon assets for DBSutra UI (customized from longbridge/gpui-kit)."
+license.workspace = true
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+rust-embed = { version = "8.7.2", features = ["interpolate-folder-path"] }

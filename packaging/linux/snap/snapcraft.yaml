@@ -1,0 +1,40 @@
+name: dbsutra
+base: core24
+version: '0.1.0'
+summary: Native GPU-accelerated multi-database IDE
+description: |
+  DBSutra is a native, memory-efficient multi-database client built with Rust and GPUI.
+grade: stable
+confinement: strict
+
+apps:
+  dbsutra:
+    command: bin/dbsutra
+    extensions: [gnome]
+    plugs:
+      - network
+      - network-bind
+      - home
+      - opengl
+      - wayland
+      - x11
+      - password-manager-service
+
+parts:
+  dbsutra:
+    plugin: rust
+    source: .
+    rust-features: []
+    build-packages:
+      - cmake
+      - clang
+      - pkg-config
+      - libfontconfig1-dev
+      - libfreetype6-dev
+      - libxkbcommon-dev
+      - libwayland-dev
+      - libvulkan-dev
+    stage-packages:
+      - libfontconfig1
+      - libxkbcommon0
+      - libvulkan1

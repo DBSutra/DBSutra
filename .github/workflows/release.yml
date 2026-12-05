@@ -1,0 +1,257 @@
+name: Release Cross-Platform Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0-beta.1)"
+        required: true
+        default: "v0.1.0-beta.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      is_prerelease: ${{ steps.info.outputs.is_prerelease }}
+    steps:
+      - id: info
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          IS_PRE="false"
+          if echo "$TAG" | grep -q '-'; then
+            IS_PRE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+
+  macos-universal:
+    name: macOS Universal (arm64 + x86_64)
+    needs: meta
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Universal .app, .dmg, .pkg, and per-arch tarballs
+        env:
+          DBSUTRA_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          chmod +x packaging/macos/build_universal_dmg.sh
+          ./packaging/macos/build_universal_dmg.sh universal
+
+          # Package full DBSutra.app as universal tarball
+          tar -C dist/macos -czf "dist/macos/DBSutra-${DBSUTRA_VERSION}-macos-universal.tar.gz" DBSutra.app
+
+          # Package standalone Apple Silicon & Intel tarballs
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            STAGE="dist/macos/stage-$t"
+            mkdir -p "$STAGE"
+            cp "target/$t/release/dbsutra" "$STAGE/dbsutra"
+            chmod +x "$STAGE/dbsutra"
+            cp README.md LICENSE "$STAGE/"
+            tar -C "$STAGE" -czf "dist/macos/DBSutra-${DBSUTRA_VERSION}-${t}.tar.gz" dbsutra README.md LICENSE
+            rm -rf "$STAGE"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dbsutra-macos-universal
+          path: |
+            dist/macos/*.dmg
+            dist/macos/*.pkg
+            dist/macos/*.tar.gz
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            file_arch: x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - arch: arm64
+            file_arch: aarch64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p dbsutra-app
+      - name: Build Windows MSI, NSIS Setup, and Portable Zip
+        shell: pwsh
+        env:
+          DBSUTRA_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $ver = $env:DBSUTRA_VERSION
+          $fileArch = "${{ matrix.file_arch }}"
+          $targetDir = "target/${{ matrix.target }}/release"
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+
+          # 1. WiX MSI Installer
+          dotnet tool install --global wix --version 5.0.2
+          wix build packaging/windows/wix/main.wxs -d TargetDir="$targetDir" -arch ${{ matrix.arch }} -o "dist/windows/DBSutra-$ver-$fileArch.msi"
+
+          # 2. Portable Archive (.zip)
+          $zipStage = "dist/windows/portable-$fileArch"
+          New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+          Copy-Item "$targetDir/dbsutra.exe" "$zipStage/dbsutra.exe"
+          Copy-Item "README.md" "$zipStage/README.md"
+          Copy-Item "LICENSE" "$zipStage/LICENSE"
+          Compress-Archive -Path "$zipStage/*" -DestinationPath "dist/windows/DBSutra-$ver-$fileArch-windows.zip" -Force
+          Remove-Item -Recurse -Force $zipStage
+
+          # 3. NSIS Installer (.exe) on x64
+          if ("${{ matrix.arch }}" -eq "x64") {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            if (Test-Path $makensis) {
+              & $makensis "/DTARGET_EXE=..\..\$targetDir\dbsutra.exe" "/DOUT_FILE=..\..\dist\windows\DBSutra-$ver-$fileArch-setup.exe" "/DVERSION=$ver" packaging\windows\nsis\installer.nsi
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dbsutra-windows-${{ matrix.file_arch }}
+          path: |
+            dist/windows/*.msi
+            dist/windows/*.zip
+            dist/windows/*.exe
+
+  linux:
+    name: Linux (${{ matrix.file_arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            file_arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            file_arch: aarch64
+            deb_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev cmake clang pkg-config rpm desktop-file-utils
+      - run: cargo build --release --locked -p dbsutra-app
+      - run: cargo install cargo-deb cargo-generate-rpm --locked
+      - name: Package .deb, .rpm, .AppImage, and .tar.gz
+        env:
+          DBSUTRA_VERSION: ${{ needs.meta.outputs.version }}
+          APPIMAGE_ARCH: ${{ matrix.file_arch }}
+        run: |
+          mkdir -p dist/linux
+          cargo deb -p dbsutra-app
+          DEB_SRC="$(ls target/debian/*.deb | head -n 1)"
+          cp "$DEB_SRC" "dist/linux/DBSutra-${DBSUTRA_VERSION}-${{ matrix.deb_arch }}.deb"
+
+          cargo generate-rpm -p crates/dbsutra-app
+          RPM_SRC="$(ls target/generate-rpm/*.rpm | head -n 1)"
+          cp "$RPM_SRC" "dist/linux/DBSutra-${DBSUTRA_VERSION}-${{ matrix.file_arch }}.rpm"
+
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.file_arch }}.AppImage" -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          export PATH="/tmp:$PATH"
+
+          chmod +x packaging/linux/appimage/build_appimage.sh
+          ./packaging/linux/appimage/build_appimage.sh
+
+          # Standalone binary tarball
+          STAGE="dist/linux/stage-${{ matrix.file_arch }}"
+          mkdir -p "$STAGE"
+          cp target/release/dbsutra "$STAGE/dbsutra"
+          chmod +x "$STAGE/dbsutra"
+          cp README.md LICENSE "$STAGE/"
+          tar -C "$STAGE" -czf "dist/linux/DBSutra-${DBSUTRA_VERSION}-${{ matrix.target }}.tar.gz" dbsutra README.md LICENSE
+          rm -rf "$STAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dbsutra-linux-${{ matrix.file_arch }}
+          path: |
+            dist/linux/*.deb
+            dist/linux/*.rpm
+            dist/linux/*.AppImage
+            dist/linux/*.tar.gz
+
+  release:
+    name: Publish GitHub Release & Checksums
+    needs: [meta, macos-universal, windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+      - name: Stage release assets, source bundles, and SHA256SUMS.txt
+        env:
+          DBSUTRA_TAG: ${{ needs.meta.outputs.tag }}
+          DBSUTRA_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          mkdir -p release-assets
+          find downloaded-artifacts -type f -exec mv -t release-assets {} +
+          git archive --format=tar.gz --prefix="DBSutra-${DBSUTRA_VERSION}/" HEAD -o "release-assets/DBSutra-${DBSUTRA_VERSION}-source.tar.gz"
+          git archive --format=zip --prefix="DBSutra-${DBSUTRA_VERSION}/" HEAD -o "release-assets/DBSutra-${DBSUTRA_VERSION}-source.zip"
+          (cd release-assets && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: "DBSutra ${{ needs.meta.outputs.tag }}"
+          prerelease: ${{ needs.meta.outputs.is_prerelease == 'true' }}
+          draft: false
+          generate_release_notes: true
+          body: |
+            ## DBSutra ${{ needs.meta.outputs.tag }}
+
+            Native GPU-accelerated multi-database IDE built with Rust & GPUI.
+
+            ### Downloads
+            | Platform | Architecture | Packages |
+            | --- | --- | --- |
+            | **macOS** (11.0+) | Apple Silicon + Intel (Universal) | `.dmg`, `.pkg`, `.tar.gz` |
+            | **Windows** (10/11) | `x86_64`, `aarch64` | `.msi`, `-setup.exe`, portable `.zip` |
+            | **Linux** | `x86_64`, `aarch64` | `.deb`, `.rpm`, `.AppImage`, `.tar.gz` |
+            | **Source** | Platform-independent | `.tar.gz`, `.zip` |
+
+            ### Verification
+            Verify any downloaded binary against `SHA256SUMS.txt`:
+            ```sh
+            shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+            ```
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
