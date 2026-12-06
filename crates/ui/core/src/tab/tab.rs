@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
-use crate::{h_flex, ActiveTheme, Icon, IconName, Selectable, Sizable, Size, StyledExt};
+use super::chrome::SharedChromeState;
+use crate::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, StyledExt, h_flex};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, Div, Edges, ElementId, Hsla, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Pixels, RenderOnce, SharedString, StatefulInteractiveElement,
-    Styled, Window, canvas, div, point, px, relative, rems,
+    ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, px, relative, rems,
 };
 
 /// Tab variants.
@@ -390,7 +391,10 @@ pub struct Tab {
     pub(super) disabled: bool,
     pub(super) selected: bool,
     is_first_tab: bool,
-    draw_self_right_flare: bool,
+    prev_selected: bool,
+    next_selected: bool,
+    show_separator_pipe: bool,
+    chrome_state: Option<SharedChromeState>,
     focus_accent: bool,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
@@ -436,7 +440,10 @@ impl Default for Tab {
             disabled: false,
             selected: false,
             is_first_tab: false,
-            draw_self_right_flare: true,
+            prev_selected: false,
+            next_selected: false,
+            show_separator_pipe: false,
+            chrome_state: None,
             focus_accent: false,
             prefix: None,
             suffix: None,
@@ -513,14 +520,29 @@ impl Tab {
         self
     }
 
-    /// Mark whether this is the first tab (`ix == 0`), suppressing left-side flare/gap.
+    /// Mark whether this is the first tab (`ix == 0` with no left neighbor).
     pub(super) fn first_tab(mut self, first: bool) -> Self {
         self.is_first_tab = first;
         self
     }
 
-    pub(super) fn draw_self_right_flare(mut self, draw: bool) -> Self {
-        self.draw_self_right_flare = draw;
+    pub(super) fn prev_selected(mut self, prev_selected: bool) -> Self {
+        self.prev_selected = prev_selected;
+        self
+    }
+
+    pub(super) fn next_selected(mut self, next_selected: bool) -> Self {
+        self.next_selected = next_selected;
+        self
+    }
+
+    pub(super) fn show_separator_pipe(mut self, show: bool) -> Self {
+        self.show_separator_pipe = show;
+        self
+    }
+
+    pub(super) fn chrome_state(mut self, state: SharedChromeState) -> Self {
+        self.chrome_state = Some(state);
         self
     }
 
@@ -584,105 +606,6 @@ impl Sizable for Tab {
     }
 }
 
-/// Paint an inverse bottom concave quarter-circle fillet (`flare_r` x `flare_r`) when `flare_r > 0`,
-/// filling with `fill` (`tab_active`) and stroking a continuous 1px `border_color` arc.
-pub fn tab_flare_corner(
-    is_left: bool,
-    flare_r: Pixels,
-    fill: Hsla,
-    border_color: Hsla,
-) -> AnyElement {
-    tab_flare_corner_positioned(is_left, false, flare_r, fill, border_color)
-}
-
-/// Paint an active tab's right bottom inverse flare positioned at `.left_0().bottom_0()`
-/// inside the immediately following sibling so natural paint order never occludes it.
-pub fn tab_flare_corner_on_next(
-    flare_r: Pixels,
-    fill: Hsla,
-    border_color: Hsla,
-) -> AnyElement {
-    tab_flare_corner_positioned(false, true, flare_r, fill, border_color)
-}
-
-fn tab_flare_corner_positioned(
-    is_left: bool,
-    align_left_zero: bool,
-    flare_r: Pixels,
-    fill: Hsla,
-    border_color: Hsla,
-) -> AnyElement {
-    if flare_r <= px(0.5) {
-        return div().into_any_element();
-    }
-    div()
-        .absolute()
-        .bottom_0()
-        .when(align_left_zero, |d| d.left_0())
-        .when(!align_left_zero && is_left, |d| d.left(-flare_r))
-        .when(!align_left_zero && !is_left, |d| d.right(-flare_r))
-        .w(flare_r)
-        .h(flare_r)
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let o = bounds.origin;
-                    let w = bounds.size.width;
-                    let h = bounds.size.height;
-                    let k = 0.55228_f32;
-                    let half = px(0.5);
-
-                    let mut fill_b = PathBuilder::fill();
-                    let mut stroke_b = PathBuilder::stroke(px(1.0));
-                    if is_left {
-                        // Bottom-left concave wedge filled up to tab edge (o.x + w)
-                        fill_b.move_to(point(o.x + w, o.y));
-                        fill_b.line_to(point(o.x + w, o.y + h));
-                        fill_b.line_to(point(o.x, o.y + h));
-                        fill_b.cubic_bezier_to(
-                            point(o.x + w, o.y),
-                            point(o.x + w * k, o.y + h - half),
-                            point(o.x + w - half, o.y + h * k),
-                        );
-
-                        stroke_b.move_to(point(o.x, o.y + h - half));
-                        stroke_b.cubic_bezier_to(
-                            point(o.x + w - half, o.y),
-                            point(o.x + w * k, o.y + h - half),
-                            point(o.x + w - half, o.y + h * k),
-                        );
-                    } else {
-                        // Bottom-right concave wedge filled from tab edge (o.x)
-                        fill_b.move_to(point(o.x, o.y));
-                        fill_b.line_to(point(o.x, o.y + h));
-                        fill_b.line_to(point(o.x + w, o.y + h));
-                        fill_b.cubic_bezier_to(
-                            point(o.x, o.y),
-                            point(o.x + w * (1.0 - k), o.y + h - half),
-                            point(o.x + half, o.y + h * k),
-                        );
-
-                        stroke_b.move_to(point(o.x + half, o.y));
-                        stroke_b.cubic_bezier_to(
-                            point(o.x + w, o.y + h - half),
-                            point(o.x + half, o.y + h * k),
-                            point(o.x + w * (1.0 - k), o.y + h - half),
-                        );
-                    }
-                    if let Ok(path) = fill_b.build() {
-                        window.paint_path(path, fill);
-                    }
-                    if let Ok(path) = stroke_b.build() {
-                        window.paint_path(path, border_color);
-                    }
-                },
-            )
-            .size_full(),
-        )
-        .into_any_element()
-}
-
 impl RenderOnce for Tab {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut tab_style = if self.selected {
@@ -700,42 +623,34 @@ impl RenderOnce for Tab {
         let inner_height = self.variant.inner_height(self.size);
         let height = self.variant.height(self.size);
         let is_browser_tab = self.variant == TabVariant::Tab;
-        let top_right_radius = if is_browser_tab {
-            cx.theme().radius.min(px(10.))
-        } else {
-            tab_style.radius
-        };
-        let top_left_radius = if is_browser_tab && self.is_first_tab {
-            cx.theme().panel_radius.min(px(12.))
-        } else {
-            top_right_radius
-        };
-        let flare_r = if is_browser_tab && cx.theme().radius > px(0.1) {
-            cx.theme().radius.min(px(8.))
-        } else {
-            px(0.)
-        };
-
-        let border_left = if is_browser_tab && self.is_first_tab {
-            px(0.)
-        } else {
-            tab_style.borders.left
-        };
-        let hover_border_left = if is_browser_tab && self.is_first_tab {
-            px(0.)
-        } else {
-            hover_style.borders.left
-        };
-        let border_top = if is_browser_tab && self.selected && cx.theme().panel_gap > px(0.) {
-            px(0.)
-        } else {
-            tab_style.borders.top
-        };
-        let use_curved_canvas = is_browser_tab && self.selected && flare_r > px(0.5);
-        let panel_has_gap = cx.theme().panel_gap > px(0.);
-        let bg_paint = tab_style.bg;
-        let border_paint = tab_style.border_color;
         let is_first = self.is_first_tab;
+        let chrome_managed = is_browser_tab && self.chrome_state.is_some();
+
+        let flare_r = px(super::chrome::compute_flare_radius(
+            f32::from(cx.theme().radius),
+            f32::from(height),
+        ));
+        let hover_tr = if cx.theme().radius <= px(0.5) {
+            px(0.)
+        } else {
+            cx.theme().radius.min(height * 0.5)
+        };
+        let hover_tl = if is_first {
+            cx.theme().panel_radius.max(px(0.)).min(height * 0.5)
+        } else {
+            hover_tr
+        };
+        let pipe_height = match self.size {
+            Size::XSmall => px(10.),
+            Size::Small => px(12.),
+            Size::Large => px(16.),
+            _ => px(14.),
+        };
+        let active_probe_state = if chrome_managed && self.selected {
+            self.chrome_state.clone()
+        } else {
+            None
+        };
 
         self.base
             .id(self.id)
@@ -752,126 +667,85 @@ impl RenderOnce for Tab {
                 Size::Large => this.text_size(rems(0.92)),
                 _ => this.text_size(rems(0.80)),
             })
-            .when(!use_curved_canvas, |this| this.bg(tab_style.bg))
-            .relative()
-            .when(!use_curved_canvas, |this| {
-                this.border_l(border_left)
+            .when(!chrome_managed, |this| {
+                this.bg(tab_style.bg)
+                    .border_l(if is_browser_tab && is_first {
+                        px(0.)
+                    } else {
+                        tab_style.borders.left
+                    })
                     .border_r(tab_style.borders.right)
-                    .border_t(border_top)
+                    .border_t(
+                        if is_browser_tab && self.selected && cx.theme().panel_gap > px(0.) {
+                            px(0.)
+                        } else {
+                            tab_style.borders.top
+                        },
+                    )
                     .border_b(tab_style.borders.bottom)
                     .border_color(tab_style.border_color)
             })
-            .when(is_browser_tab && !use_curved_canvas, |this| {
-                this.rounded_tl(top_left_radius)
-                    .rounded_tr(top_right_radius)
-                    .rounded_bl(px(0.))
-                    .rounded_br(px(0.))
-            })
-            .when(use_curved_canvas, |this| {
+            .relative()
+            .when_some(active_probe_state, |this, state| {
                 this.child(
                     canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let x0 = bounds.origin.x;
-                            let y0 = bounds.origin.y;
-                            let x1 = x0 + bounds.size.width;
-                            let y1 = y0 + bounds.size.height;
-                            let tl = top_left_radius.min(bounds.size.height * 0.5).min(bounds.size.width * 0.45);
-                            let tr = top_right_radius.min(bounds.size.height * 0.5).min(bounds.size.width * 0.45);
-                            let fl = if is_first { px(0.) } else { flare_r.min(bounds.size.height * 0.45) };
-                            let fr = flare_r.min(bounds.size.height * 0.45);
-                            let k = 0.55228_f32;
-                            let half = px(0.5);
-
-                            let mut fill_b = PathBuilder::fill();
-                            fill_b.move_to(point(x0, y1));
-                            fill_b.line_to(point(x0, y0 + tl));
-                            if tl > px(0.5) {
-                                fill_b.cubic_bezier_to(
-                                    point(x0 + tl, y0),
-                                    point(x0, y0 + tl * (1.0 - k)),
-                                    point(x0 + tl * (1.0 - k), y0),
-                                );
-                            }
-                            fill_b.line_to(point(x1 - tr, y0));
-                            if tr > px(0.5) {
-                                fill_b.cubic_bezier_to(
-                                    point(x1, y0 + tr),
-                                    point(x1 - tr * (1.0 - k), y0),
-                                    point(x1, y0 + tr * (1.0 - k)),
-                                );
-                            }
-                            fill_b.line_to(point(x1, y1));
-                            fill_b.line_to(point(x0, y1));
-                            if let Ok(path) = fill_b.build() {
-                                window.paint_path(path, bg_paint);
-                            }
-
-                            let mut stroke_b = PathBuilder::stroke(px(1.0));
-                            if is_first && panel_has_gap {
-                                // TabPanel outer border already paints top & top-left corner
-                                stroke_b.move_to(point(x1 - tr, y0 + half));
-                            } else {
-                                if is_first {
-                                    stroke_b.move_to(point(x0 + half, y1));
-                                } else {
-                                    stroke_b.move_to(point(x0 + half, y1 - fl));
-                                }
-                                stroke_b.line_to(point(x0 + half, y0 + tl));
-                                if tl > px(0.5) {
-                                    stroke_b.cubic_bezier_to(
-                                        point(x0 + tl, y0 + half),
-                                        point(x0 + half, y0 + tl * (1.0 - k)),
-                                        point(x0 + tl * (1.0 - k), y0 + half),
-                                    );
-                                }
-                                stroke_b.line_to(point(x1 - tr, y0 + half));
-                            }
-                            if tr > px(0.5) {
-                                stroke_b.cubic_bezier_to(
-                                    point(x1 - half, y0 + tr),
-                                    point(x1 - tr * (1.0 - k), y0 + half),
-                                    point(x1 - half, y0 + tr * (1.0 - k)),
-                                );
-                            }
-                            stroke_b.line_to(point(x1 - half, y1 - fr));
-                            if let Ok(path) = stroke_b.build() {
-                                window.paint_path(path, border_paint);
-                            }
+                        move |bounds, _, _| {
+                            let mut current = state.get();
+                            current.active_tab = Some(bounds);
+                            current.is_first_tab = is_first;
+                            state.set(current);
                         },
+                        |_, _, _, _| {},
                     )
                     .absolute()
                     .size_full(),
                 )
             })
-            .when(!is_browser_tab, |this| this.rounded(tab_style.radius))
-            .when(!self.selected && !self.disabled, |this| {
-                this.hover(|this| {
-                    let s = this
-                        .text_color(hover_style.fg)
-                        .bg(hover_style.bg)
-                        .border_l(hover_border_left)
-                        .border_r(hover_style.borders.right)
-                        .border_t(hover_style.borders.top)
-                        .border_b(hover_style.borders.bottom)
-                        .border_color(hover_style.border_color);
-                    if is_browser_tab {
-                        s.rounded_tl(top_left_radius)
-                            .rounded_tr(top_right_radius)
-                            .rounded_bl(px(0.))
-                            .rounded_br(px(0.))
-                    } else {
-                        s.rounded(tab_style.radius)
-                    }
-                })
+            .when(chrome_managed && !self.selected && !self.disabled, |this| {
+                let inset_l = if self.prev_selected { flare_r } else { px(0.) };
+                let inset_r = if self.next_selected { flare_r } else { px(0.) };
+                let tl_hover = if self.prev_selected { px(0.) } else { hover_tl };
+                let tr_hover = if self.next_selected { px(0.) } else { hover_tr };
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom(px(1.))
+                        .left(inset_l)
+                        .right(inset_r)
+                        .rounded_tl(tl_hover)
+                        .rounded_tr(tr_hover)
+                        .hover(move |s| s.bg(hover_style.bg)),
+                )
             })
-            .when(self.selected && is_browser_tab && flare_r > px(0.5), |this| {
-                this.when(!self.is_first_tab, |this| {
-                    this.child(tab_flare_corner(true, flare_r, tab_style.bg, tab_style.border_color))
-                })
-                .when(self.draw_self_right_flare, |this| {
-                    this.child(tab_flare_corner(false, flare_r, tab_style.bg, tab_style.border_color))
-                })
+            .when(!is_browser_tab, |this| this.rounded(tab_style.radius))
+            .when(
+                !chrome_managed && !self.selected && !self.disabled,
+                |this| {
+                    let hover_border_left = if is_browser_tab && is_first {
+                        px(0.)
+                    } else {
+                        hover_style.borders.left
+                    };
+                    this.hover(|this| {
+                        let s = this
+                            .text_color(hover_style.fg)
+                            .bg(hover_style.bg)
+                            .border_l(hover_border_left)
+                            .border_r(hover_style.borders.right)
+                            .border_t(hover_style.borders.top)
+                            .border_b(hover_style.borders.bottom)
+                            .border_color(hover_style.border_color);
+                        if is_browser_tab {
+                            s
+                        } else {
+                            s.rounded(tab_style.radius)
+                        }
+                    })
+                },
+            )
+            .when(chrome_managed && !self.selected && !self.disabled, |this| {
+                this.hover(|s| s.text_color(hover_style.fg))
             })
             .when_some(self.prefix, |this, prefix| this.child(prefix))
             .child(
@@ -905,12 +779,25 @@ impl RenderOnce for Tab {
                     .bg(tab_style.inner_bg)
                     .rounded(tab_style.inner_radius)
                     .when(tab_style.shadow, |this| this.shadow_xs())
-                    .hover(|this| {
-                        this.bg(hover_style.inner_bg)
-                            .rounded(hover_style.inner_radius)
+                    .when(!chrome_managed, |this| {
+                        this.hover(|this| {
+                            this.bg(hover_style.inner_bg)
+                                .rounded(hover_style.inner_radius)
+                        })
                     }),
             )
             .when_some(self.suffix, |this, suffix| this.child(suffix))
+            .when(self.show_separator_pipe, |this| {
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .bottom(px(1.))
+                        .right(px(-0.5))
+                        .items_center()
+                        .child(div().w(px(1.)).h(pipe_height).bg(tab_style.border_color)),
+                )
+            })
             .when(!self.disabled, |this| {
                 this.when_some(self.on_click.clone(), |this, on_click| {
                     this.on_click(move |event, window, cx| on_click(event, window, cx))

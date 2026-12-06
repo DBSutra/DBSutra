@@ -1,3 +1,4 @@
+mod chrome;
 mod tab;
 mod tab_bar;
 
