@@ -230,6 +230,8 @@ pub struct KeyNamespaceInfo {
     pub prefix: String,
     pub sample_keys: Vec<String>,
     pub estimated_count: usize,
+    #[serde(default)]
+    pub key_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

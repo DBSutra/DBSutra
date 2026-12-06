@@ -73,6 +73,89 @@ pub struct CustomCommand {
     pub has_script_handler: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GridTextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl GridTextAlign {
+    pub fn label(&self) -> &'static str {
+        match self {
+            GridTextAlign::Left => "Left",
+            GridTextAlign::Center => "Center",
+            GridTextAlign::Right => "Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridTypeStyle {
+    pub align: GridTextAlign,
+    /// Color preset ("auto", "cyan", "blue", "emerald", "amber", "purple", "pink", "red", "muted") or `#RRGGBB`.
+    pub color: String,
+}
+
+impl Default for GridTypeStyle {
+    fn default() -> Self {
+        Self {
+            align: GridTextAlign::Left,
+            color: "auto".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridTypeStyles {
+    pub numeric: GridTypeStyle,
+    pub boolean: GridTypeStyle,
+    pub text: GridTypeStyle,
+    pub temporal: GridTypeStyle,
+    pub identifier: GridTypeStyle,
+    pub structured: GridTypeStyle,
+    pub binary: GridTypeStyle,
+}
+
+impl Default for GridTypeStyles {
+    fn default() -> Self {
+        Self {
+            numeric: GridTypeStyle {
+                align: GridTextAlign::Right,
+                color: "cyan".to_string(),
+            },
+            boolean: GridTypeStyle {
+                align: GridTextAlign::Center,
+                color: "amber".to_string(),
+            },
+            text: GridTypeStyle {
+                align: GridTextAlign::Left,
+                color: "auto".to_string(),
+            },
+            temporal: GridTypeStyle {
+                align: GridTextAlign::Left,
+                color: "pink".to_string(),
+            },
+            identifier: GridTypeStyle {
+                align: GridTextAlign::Left,
+                color: "emerald".to_string(),
+            },
+            structured: GridTypeStyle {
+                align: GridTextAlign::Left,
+                color: "purple".to_string(),
+            },
+            binary: GridTypeStyle {
+                align: GridTextAlign::Left,
+                color: "muted".to_string(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPreferences {
@@ -105,6 +188,8 @@ pub struct UiPreferences {
     pub max_history_entries: usize,
     #[serde(default)]
     pub explorer_detailed: bool,
+    #[serde(default)]
+    pub grid_type_styles: GridTypeStyles,
 }
 
 fn default_blur_radius() -> f32 {
@@ -142,6 +227,7 @@ impl Default for UiPreferences {
             pin_serial_column: true,
             max_history_entries: 200,
             explorer_detailed: false,
+            grid_type_styles: GridTypeStyles::default(),
         }
     }
 }

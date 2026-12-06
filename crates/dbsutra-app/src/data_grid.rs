@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use dbsutra_core::{
     CellCoord, EngineKind, ForeignKeyInfo, GridSelection, QueryResult, StagedChanges, Value,
 };
+use dbsutra_extensions::{GridTextAlign, GridTypeStyles};
 use dbsutra_ui::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -27,7 +28,8 @@ use crate::structured_viewer::{
     FoldLine, build_json_tree_lines, build_syntax_folded_lines, render_fold_line_row,
 };
 use crate::theme_bridge::{
-    ResolvedDBSutraTheme, r_lg, r_sm, r_xs, shortcut_label, shortcut_matches,
+    ResolvedDBSutraTheme, classify_data_type, r_lg, r_sm, r_xs, resolve_grid_color,
+    resolve_grid_header_type_color, shortcut_label, shortcut_matches, style_for_category,
 };
 
 const GUTTER_WIDTH: f32 = 54.0;
@@ -169,6 +171,7 @@ pub struct DataGridView {
     row_height: f32,
     show_null_badges: bool,
     pin_serial_column: bool,
+    type_styles: GridTypeStyles,
     table_viewport_bounds: Option<Bounds<Pixels>>,
     is_dragging_selection: bool,
     is_dragging_rows: bool,
@@ -220,6 +223,7 @@ impl DataGridView {
         row_height: f32,
         show_null_badges: bool,
         pin_serial_column: bool,
+        type_styles: GridTypeStyles,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -279,6 +283,7 @@ impl DataGridView {
             row_height,
             show_null_badges,
             pin_serial_column,
+            type_styles,
             table_viewport_bounds: None,
             is_dragging_selection: false,
             is_dragging_rows: false,
@@ -315,12 +320,14 @@ impl DataGridView {
         row_height: f32,
         show_null_badges: bool,
         pin_serial_column: bool,
+        type_styles: GridTypeStyles,
         cx: &mut Context<Self>,
     ) {
         self.theme = theme;
         self.row_height = row_height;
         self.show_null_badges = show_null_badges;
         self.pin_serial_column = pin_serial_column;
+        self.type_styles = type_styles;
         cx.notify();
     }
 
@@ -2802,14 +2809,17 @@ impl Render for DataGridView {
                                                 )
                                             }),
                                     )
-                                    .child(
+                                    .child({
+                                        let hdr_cat = classify_data_type(&meta.data_type, None);
+                                        let hdr_style = style_for_category(&self.type_styles, hdr_cat);
+                                        let hdr_col = resolve_grid_header_type_color(&hdr_style.color, &theme);
                                         div()
                                             .text_size(rems(0.72))
                                             .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(theme.text_muted)
+                                            .text_color(hdr_col)
                                             .truncate()
-                                            .child(meta.data_type.clone()),
-                                    ),
+                                            .child(meta.data_type.clone())
+                                    }),
                             )
                             // Thick invisible divider hit zone straddling the column right edge
                             .child(
@@ -3063,7 +3073,15 @@ impl Render for DataGridView {
 
                                     let val = view.effective_cell_value(r, c);
                                     let fk_opt = view.fk_for_column(c).cloned();
-                                    let is_numeric = matches!(val, Value::I64(_) | Value::F64(_));
+                                    let col_type_str = view
+                                        .result
+                                        .columns
+                                        .get(c)
+                                        .map(|m| m.data_type.as_str())
+                                        .unwrap_or("");
+                                    let val_cat = classify_data_type(col_type_str, Some(&val));
+                                    let val_style = style_for_category(&view.type_styles, val_cat).clone();
+                                    let value_fg = resolve_grid_color(&val_style.color, &theme);
 
                                     let cell_bg = if is_editing_here {
                                         theme.bg_elevated
@@ -3248,26 +3266,40 @@ impl Render for DataGridView {
                                         })
                                         .child(if val.is_null() && view.show_null_badges {
                                             div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(r_xs(cx))
-                                                .bg(theme.null_badge_bg)
-                                                .text_size(rems(0.76))
-                                                .text_color(theme.text_muted)
-                                                .child("NULL")
+                                                .flex_1()
+                                                .flex()
+                                                .map(|d| match val_style.align {
+                                                    GridTextAlign::Center => d.justify_center(),
+                                                    GridTextAlign::Right => d.justify_end(),
+                                                    GridTextAlign::Left => d.justify_start(),
+                                                })
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(r_xs(cx))
+                                                        .bg(theme.null_badge_bg)
+                                                        .text_size(rems(0.76))
+                                                        .text_color(theme.text_muted)
+                                                        .child("NULL"),
+                                                )
                                                 .into_any_element()
                                         } else {
                                             div()
                                                 .flex_1()
                                                 .text_size(cx.theme().mono_font_size)
                                                 .font_family(cx.theme().mono_font_family.clone())
-                                                .when(is_numeric, |d| d.text_right())
+                                                .map(|d| match val_style.align {
+                                                    GridTextAlign::Left => d,
+                                                    GridTextAlign::Center => d.text_center(),
+                                                    GridTextAlign::Right => d.text_right(),
+                                                })
                                                 .text_color(if is_modified {
                                                     theme.warning
                                                 } else if fk_opt.is_some() {
                                                     theme.selection_border
                                                 } else {
-                                                    theme.text_primary
+                                                    value_fg
                                                 })
                                                 .truncate()
                                                 .child(val.display_inline(120))
