@@ -112,7 +112,24 @@ impl ConnectionManager {
             EngineKind::Sqlite => Arc::new(crate::sqlite::SqliteSession::connect(profile).await?),
             #[cfg(feature = "driver-libsql")]
             EngineKind::LibSql => {
-                Arc::new(crate::libsql_driver::LibSqlSession::connect(profile).await?)
+                if crate::libsql_driver::LibSqlSession::remote_target(profile).is_some() {
+                    Arc::new(crate::libsql_driver::LibSqlSession::connect(profile).await?)
+                } else {
+                    #[cfg(feature = "driver-sqlite")]
+                    {
+                        Arc::new(
+                            crate::sqlite::SqliteSession::connect_with_engine(
+                                profile,
+                                EngineKind::LibSql,
+                            )
+                            .await?,
+                        )
+                    }
+                    #[cfg(not(feature = "driver-sqlite"))]
+                    {
+                        Arc::new(crate::libsql_driver::LibSqlSession::connect(profile).await?)
+                    }
+                }
             }
             #[cfg(feature = "driver-duckdb")]
             EngineKind::DuckDb => {

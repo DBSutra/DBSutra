@@ -19,35 +19,33 @@ pub struct LibSqlSession {
 }
 
 impl LibSqlSession {
-    pub async fn connect(profile: &ConnectionProfile) -> Result<Self> {
-        let uri = profile
+    pub fn remote_target(profile: &ConnectionProfile) -> Option<String> {
+        profile
             .uri
             .clone()
             .filter(|s| !s.is_empty())
-            .or_else(|| profile.file_path.clone());
+            .or_else(|| profile.file_path.clone())
+            .filter(|target| {
+                target.starts_with("libsql://")
+                    || target.starts_with("https://")
+                    || target.starts_with("http://")
+            })
+    }
+
+    pub async fn connect(profile: &ConnectionProfile) -> Result<Self> {
+        let target = Self::remote_target(profile).context(
+            "Remote libSQL / Turso connections require a libsql://, https://, or http:// URL",
+        )?;
         let auth_token = profile
             .options
             .get("auth_token")
             .cloned()
             .unwrap_or_else(|| profile.password.clone());
 
-        let db = if let Some(ref target) = uri
-            && (target.starts_with("libsql://")
-                || target.starts_with("https://")
-                || target.starts_with("http://"))
-        {
-            Builder::new_remote(target.clone(), auth_token)
-                .build()
-                .await
-                .context("Failed connecting to remote libSQL / Turso endpoint")?
-        } else {
-            let path = uri.unwrap_or_else(|| profile.database.clone());
-            if path.is_empty() || path == ":memory:" {
-                Builder::new_local(":memory:").build().await?
-            } else {
-                Builder::new_local(path).build().await?
-            }
-        };
+        let db = Builder::new_remote(target, auth_token)
+            .build()
+            .await
+            .context("Failed connecting to remote libSQL / Turso endpoint")?;
 
         let conn = db.connect().context("Failed creating libSQL connection")?;
         Ok(Self {

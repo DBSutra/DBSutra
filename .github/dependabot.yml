@@ -3,8 +3,19 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "core-text"
+      - dependency-name: "xattr"
+      - dependency-name: "notify"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "itertools"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "html5ever"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    open-pull-requests-limit: 3

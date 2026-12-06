@@ -22,6 +22,13 @@ pub struct SqliteSession {
 
 impl SqliteSession {
     pub async fn connect(profile: &ConnectionProfile) -> Result<Self> {
+        Self::connect_with_engine(profile, EngineKind::Sqlite).await
+    }
+
+    pub async fn connect_with_engine(
+        profile: &ConnectionProfile,
+        engine: EngineKind,
+    ) -> Result<Self> {
         let path = profile
             .file_path
             .clone()
@@ -56,7 +63,7 @@ impl SqliteSession {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            engine: EngineKind::Sqlite,
+            engine,
             read_only,
         })
     }

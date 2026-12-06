@@ -2,10 +2,10 @@
 !include "MUI2.nsh"
 
 !ifndef TARGET_EXE
-  !define TARGET_EXE "..\..\target\release\dbsutra.exe"
+  !define TARGET_EXE "..\..\..\target\release\dbsutra.exe"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "..\..\dist\windows\DBSutra-Setup.exe"
+  !define OUT_FILE "..\..\..\dist\windows\DBSutra-Setup.exe"
 !endif
 !ifndef VERSION
   !define VERSION "0.1.0"

@@ -47,7 +47,7 @@ jobs:
     needs: meta
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -72,7 +72,7 @@ jobs:
             tar -C "$STAGE" -czf "dist/macos/DBSutra-${DBSUTRA_VERSION}-${t}.tar.gz" dbsutra README.md LICENSE
             rm -rf "$STAGE"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dbsutra-macos-universal
           path: |
@@ -96,7 +96,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             runner: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -113,8 +113,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
 
           # 1. WiX MSI Installer
+          $targetAbs = (Resolve-Path $targetDir).Path
           dotnet tool install --global wix --version 5.0.2
-          wix build packaging/windows/wix/main.wxs -d TargetDir="$targetDir" -arch ${{ matrix.arch }} -o "dist/windows/DBSutra-$ver-$fileArch.msi"
+          wix build packaging/windows/wix/main.wxs -d TargetDir="$targetAbs" -arch ${{ matrix.arch }} -o "dist/windows/DBSutra-$ver-$fileArch.msi"
+          if ($LASTEXITCODE -ne 0) {
+            throw "WiX MSI build failed with exit code $LASTEXITCODE"
+          }
 
           # 2. Portable Archive (.zip)
           $zipStage = "dist/windows/portable-$fileArch"
@@ -129,11 +133,17 @@ jobs:
           if ("${{ matrix.arch }}" -eq "x64") {
             choco install nsis -y --no-progress
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
-            if (Test-Path $makensis) {
-              & $makensis "/DTARGET_EXE=..\..\$targetDir\dbsutra.exe" "/DOUT_FILE=..\..\dist\windows\DBSutra-$ver-$fileArch-setup.exe" "/DVERSION=$ver" packaging\windows\nsis\installer.nsi
+            if (-not (Test-Path $makensis)) {
+              throw "NSIS makensis.exe was not found at $makensis"
+            }
+            $exeAbs = (Resolve-Path "$targetDir\dbsutra.exe").Path
+            $outAbs = Join-Path $PWD "dist\windows\DBSutra-$ver-$fileArch-setup.exe"
+            & $makensis "/DTARGET_EXE=$exeAbs" "/DOUT_FILE=$outAbs" "/DVERSION=$ver" packaging\windows\nsis\installer.nsi
+            if ($LASTEXITCODE -ne 0) {
+              throw "NSIS installer build failed with exit code $LASTEXITCODE"
             }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dbsutra-windows-${{ matrix.file_arch }}
           path: |
@@ -157,7 +167,7 @@ jobs:
             file_arch: aarch64
             deb_arch: arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux GUI & packaging dependencies
@@ -172,7 +182,8 @@ jobs:
           APPIMAGE_ARCH: ${{ matrix.file_arch }}
         run: |
           mkdir -p dist/linux
-          cargo deb -p dbsutra-app
+          DEB_VER="${DBSUTRA_VERSION//-/\~}"
+          cargo deb -p dbsutra-app --no-build --deb-version "$DEB_VER"
           DEB_SRC="$(ls target/debian/*.deb | head -n 1)"
           cp "$DEB_SRC" "dist/linux/DBSutra-${DBSUTRA_VERSION}-${{ matrix.deb_arch }}.deb"
 
@@ -195,7 +206,7 @@ jobs:
           cp README.md LICENSE "$STAGE/"
           tar -C "$STAGE" -czf "dist/linux/DBSutra-${DBSUTRA_VERSION}-${{ matrix.target }}.tar.gz" dbsutra README.md LICENSE
           rm -rf "$STAGE"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dbsutra-linux-${{ matrix.file_arch }}
           path: |
@@ -209,10 +220,10 @@ jobs:
     needs: [meta, macos-universal, windows, linux]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: downloaded-artifacts
       - name: Stage release assets, source bundles, and SHA256SUMS.txt
@@ -227,7 +238,7 @@ jobs:
           (cd release-assets && sha256sum * | sort -k2 > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: "DBSutra ${{ needs.meta.outputs.tag }}"
