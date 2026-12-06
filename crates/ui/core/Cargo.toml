@@ -42,7 +42,7 @@ uuid.workspace = true
 # Markdown & rich help rendering
 markdown = "1.0.0"
 html5ever = "0.27"
-markup5ever_rcdom = "0.3.0"
+markup5ever_rcdom = "0.40.1"
 
 # Calendar / Temporal
 chrono.workspace = true
