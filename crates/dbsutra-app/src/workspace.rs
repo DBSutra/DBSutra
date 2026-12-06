@@ -23,8 +23,8 @@ use dbsutra_core::{
 };
 use dbsutra_drivers::{ConnectionManager, ObjectKind, extract_first_statement};
 use dbsutra_extensions::{
-    ExtensionHost, GridTextAlign, GridTypeStyles, KeymapConfig, SHORTCUT_DESCRIPTORS,
-    ShortcutCategory, UiPreferences, canonical_from_event_with_ctrl,
+    DBSutraThemeSpec, ExtensionHost, GridTextAlign, GridTypeStyles, KeymapConfig,
+    SHORTCUT_DESCRIPTORS, ShortcutCategory, UiPreferences, canonical_from_event_with_ctrl,
 };
 use dbsutra_ui::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Size, TitleBar,
@@ -76,6 +76,7 @@ struct QueryTab {
     title: String,
     connection_id: Option<Uuid>,
     table_context: Option<(Uuid, Option<String>, String)>,
+    file_path: Option<PathBuf>,
     engine: EngineKind,
     editor: Entity<InputState>,
     grid: Entity<DataGridView>,
@@ -139,6 +140,7 @@ struct SearchCandidate {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CustomizeTab {
     Appearance,
+    DataGrid,
     Fonts,
     Shortcuts,
     ThemeStudio,
@@ -922,15 +924,51 @@ impl DBSutraWorkspace {
         cx.notify();
     }
 
+    fn preferred_siblings_for(section: WorkspaceSection) -> &'static [&'static str] {
+        match section {
+            WorkspaceSection::Explorer => const { &[WorkspaceSection::Explorer.panel_id_name()] },
+            WorkspaceSection::QueryEditor => const {
+                &[
+                    WorkspaceSection::QueryEditor.panel_id_name(),
+                    WorkspaceSection::Ddl.panel_id_name(),
+                    WorkspaceSection::Tools.panel_id_name(),
+                ]
+            },
+            WorkspaceSection::DataGrid
+            | WorkspaceSection::SqlDiff
+            | WorkspaceSection::Plan
+            | WorkspaceSection::History => const {
+                &[
+                    WorkspaceSection::DataGrid.panel_id_name(),
+                    WorkspaceSection::SqlDiff.panel_id_name(),
+                    WorkspaceSection::Plan.panel_id_name(),
+                    WorkspaceSection::History.panel_id_name(),
+                ]
+            },
+            WorkspaceSection::Inspector
+            | WorkspaceSection::Ddl
+            | WorkspaceSection::Customize
+            | WorkspaceSection::Tools => const {
+                &[
+                    WorkspaceSection::Inspector.panel_id_name(),
+                    WorkspaceSection::Ddl.panel_id_name(),
+                    WorkspaceSection::Customize.panel_id_name(),
+                    WorkspaceSection::Tools.panel_id_name(),
+                ]
+            },
+        }
+    }
+
     pub fn reveal_section(&self, section: WorkspaceSection, window: &mut Window, cx: &mut Context<Self>) {
         let name = section.panel_id_name();
         let panel = self.dock_panels.get(name).cloned();
+        let siblings = Self::preferred_siblings_for(section);
         self.dock_area.update(cx, |area, cx| {
-            if !area.focus_panel_by_name(name, window, cx) {
-                if let Some(panel) = panel {
-                    area.add_panel(panel, DockPlacement::Center, None, window, cx);
-                    area.focus_panel_by_name(name, window, cx);
-                }
+            if !area.focus_panel_by_name(name, window, cx)
+                && let Some(panel) = panel
+            {
+                area.add_panel_with_preferred_siblings(panel, siblings, window, cx);
+                area.focus_panel_by_name(name, window, cx);
             }
         });
         if matches!(section, WorkspaceSection::QueryEditor | WorkspaceSection::DataGrid)
@@ -948,12 +986,13 @@ impl DBSutraWorkspace {
     ) {
         let name = section.panel_id_name();
         let panel = self.dock_panels.get(name).cloned();
+        let siblings = Self::preferred_siblings_for(section);
         let prev_focus = window.focused(cx);
         self.dock_area.update(cx, |area, cx| {
             if !area.reveal_panel_preserving_focus(name, window, cx)
                 && let Some(panel) = panel
             {
-                area.add_panel(panel, DockPlacement::Center, None, window, cx);
+                area.add_panel_with_preferred_siblings(panel, siblings, window, cx);
                 area.reveal_panel_preserving_focus(name, window, cx);
             }
         });
@@ -1033,6 +1072,7 @@ impl DBSutraWorkspace {
                 prefs.grid_row_height,
                 prefs.show_null_badges,
                 prefs.pin_serial_column,
+                prefs.show_column_types,
                 prefs.grid_type_styles.clone(),
                 window,
                 cx,
@@ -1125,6 +1165,20 @@ impl DBSutraWorkspace {
                     };
                     this.apply_preferences(cx);
                 }
+                DataGridEvent::ShowColumnTypesChanged(show) => {
+                    this.prefs.show_column_types = *show;
+                    this.status_notice = if *show {
+                        "Showing column data types in Data Grid headers.".to_string()
+                    } else {
+                        "Hid column data types from Data Grid headers.".to_string()
+                    };
+                    this.apply_preferences(cx);
+                }
+                DataGridEvent::OpenTypeStyleConfig => {
+                    this.customize_tab = CustomizeTab::DataGrid;
+                    this.reveal_section(WorkspaceSection::Customize, window, cx);
+                    cx.notify();
+                }
             }
         }));
 
@@ -1134,6 +1188,7 @@ impl DBSutraWorkspace {
             title: title.into(),
             connection_id,
             table_context: None,
+            file_path: None,
             engine,
             editor,
             grid,
@@ -1293,9 +1348,18 @@ impl DBSutraWorkspace {
             let row_h = self.prefs.grid_row_height;
             let show_null = self.prefs.show_null_badges;
             let pin_serial = self.prefs.pin_serial_column;
+            let show_types = self.prefs.show_column_types;
             let type_styles = self.prefs.grid_type_styles.clone();
             tab.grid.update(cx, |g, cx| {
-                g.set_theme_and_metrics(theme, row_h, show_null, pin_serial, type_styles, cx);
+                g.set_theme_and_metrics(
+                    theme,
+                    row_h,
+                    show_null,
+                    pin_serial,
+                    show_types,
+                    type_styles,
+                    cx,
+                );
             });
         }
     }
@@ -1763,7 +1827,7 @@ impl DBSutraWorkspace {
             if !area.reveal_panel_preserving_focus(ex_name, window, cx)
                 && let Some(p) = ex_panel
             {
-                area.add_panel(p, DockPlacement::Center, None, window, cx);
+                area.add_panel_with_preferred_siblings(p, &[ex_name], window, cx);
                 area.reveal_panel_preserving_focus(ex_name, window, cx);
             }
         });
@@ -1837,6 +1901,16 @@ impl DBSutraWorkspace {
         cx.notify();
     }
 
+    fn find_table_tab_ix(&self, conn_id: Uuid, schema: &Option<String>, tname: &str) -> Option<usize> {
+        self.tabs.iter().rposition(|t| {
+            matches!(
+                &t.table_context,
+                Some((cid, sc, tn))
+                    if *cid == conn_id && tn == tname && (sc == schema || sc.is_none() || schema.is_none())
+            )
+        })
+    }
+
     fn open_table_data(
         &mut self,
         conn_id: Uuid,
@@ -1860,24 +1934,28 @@ impl DBSutraWorkspace {
                     .map(|p| p.engine.clone())
                     .unwrap_or(EngineKind::Sqlite);
                 self.status_notice = format!("Showing cached {tname} while connecting...");
-                let mut tab = Self::build_tab(
-                    format!("{} ({})", tname, eng.short_badge()),
-                    Some(conn_id),
-                    eng.clone(),
-                    "",
-                    &self.theme,
-                    &self.prefs,
-                    &self.completion_provider,
-                    window,
-                    cx,
-                );
-                tab.table_context = Some(cache_key);
-                tab.grid.update(cx, |g, cx| {
+                let target_ix = if let Some(ix) = self.find_table_tab_ix(conn_id, &schema, &tname) {
+                    ix
+                } else {
+                    let mut tab = Self::build_tab(
+                        format!("{} ({})", tname, eng.short_badge()),
+                        Some(conn_id),
+                        eng.clone(),
+                        "",
+                        &self.theme,
+                        &self.prefs,
+                        &self.completion_provider,
+                        window,
+                        cx,
+                    );
+                    tab.table_context = Some(cache_key);
+                    self.tabs.push(tab);
+                    self.tabs.len() - 1
+                };
+                self.tabs[target_ix].grid.update(cx, |g, cx| {
                     g.set_result_with_fks(eng, entry.result, entry.fks, cx);
                 });
-                self.tabs.push(tab);
-                let ix = self.tabs.len() - 1;
-                self.activate_console_tab(ix, true, window, cx);
+                self.activate_console_tab(target_ix, true, window, cx);
                 self.reveal_section(WorkspaceSection::DataGrid, window, cx);
             }
             self.connect_profile(conn_id, false, window, cx);
@@ -1891,13 +1969,7 @@ impl DBSutraWorkspace {
         self.active_table_context = Some((conn_id, schema.clone(), tname.clone()));
 
         // Reuse the latest existing console tab for this table & scroll smoothly into view
-        let existing_ix = self.tabs.iter().rposition(|t| {
-            matches!(
-                &t.table_context,
-                Some((cid, sc, tn))
-                    if *cid == conn_id && tn == &tname && (*sc == schema || sc.is_none() || schema.is_none())
-            )
-        });
+        let existing_ix = self.find_table_tab_ix(conn_id, &schema, &tname);
         let target_ix = if let Some(ix) = existing_ix {
             self.reveal_section(WorkspaceSection::QueryEditor, window, cx);
             self.activate_console_tab(ix, true, window, cx);
@@ -2182,6 +2254,17 @@ impl DBSutraWorkspace {
     }
 
     fn open_file_in_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(existing_ix) = self
+            .tabs
+            .iter()
+            .rposition(|t| t.file_path.as_ref() == Some(&path))
+        {
+            self.reveal_section(WorkspaceSection::QueryEditor, window, cx);
+            self.activate_console_tab(existing_ix, false, window, cx);
+            self.status_notice = format!("Switched to {}", path.display());
+            cx.notify();
+            return;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             self.status_notice = format!("Could not read {}", path.display());
             cx.notify();
@@ -2203,7 +2286,7 @@ impl DBSutraWorkspace {
         } else {
             EngineKind::Sqlite
         };
-        let tab = Self::build_tab(
+        let mut tab = Self::build_tab(
             name,
             self.active_connection_id,
             engine,
@@ -2214,6 +2297,7 @@ impl DBSutraWorkspace {
             window,
             cx,
         );
+        tab.file_path = Some(path.clone());
         if ext != "sql" && ext != "json" {
             tab.editor.update(cx, |ed, cx| {
                 let mut next = InputState::new(window, cx)
@@ -2506,12 +2590,17 @@ impl DBSutraWorkspace {
             }
 
             for t in self.extensions.themes() {
+                let desc = format!(
+                    "{} · {}",
+                    t.situation_hint(),
+                    if t.is_dark { "Dark" } else { "Light" }
+                );
                 all.push(SearchCandidate {
                     entry: PaletteEntry::new(
                         format!("thm-{}", t.id),
                         "Theme",
                         format!("Theme: {}", t.name),
-                        format!("Author: {}", t.author),
+                        desc,
                     ),
                     action: SearchAction::SwitchTheme(t.id),
                 });
@@ -3606,8 +3695,18 @@ impl DBSutraWorkspace {
                 let ddl_val = self.ddl_editor.read(cx).value().to_string();
                 let mono = cx.theme().mono_font_family.clone();
                 let r_b = r_xs(cx);
+                let ddl_hint = {
+                    let trimmed = ddl_val.trim_start();
+                    if trimmed.starts_with("// MongoDB") || trimmed.starts_with('{') {
+                        Some("json")
+                    } else if trimmed.starts_with('#') {
+                        Some("yaml")
+                    } else {
+                        Some("sql")
+                    }
+                };
                 let (fold_lines, all_scopes) =
-                    build_syntax_folded_lines(&ddl_val, Some("sql"), &self.ddl_collapsed_scopes);
+                    build_syntax_folded_lines(&ddl_val, ddl_hint, &self.ddl_collapsed_scopes);
                 v_flex()
                     .size_full()
                     .rounded_bl(cx.theme().panel_radius)
@@ -3997,7 +4096,17 @@ impl Render for DBSutraWorkspace {
                 let (_, insp_scopes) = build_syntax_folded_lines(&insp_val, Some("json"), &HashSet::new());
                 this.inspector_collapsed_scopes = insp_scopes.into_iter().collect();
                 let ddl_val = this.ddl_editor.read(cx).value().to_string();
-                let (_, ddl_scopes) = build_syntax_folded_lines(&ddl_val, Some("sql"), &HashSet::new());
+                let ddl_hint = {
+                    let trimmed = ddl_val.trim_start();
+                    if trimmed.starts_with("// MongoDB") || trimmed.starts_with('{') {
+                        Some("json")
+                    } else if trimmed.starts_with('#') {
+                        Some("yaml")
+                    } else {
+                        Some("sql")
+                    }
+                };
+                let (_, ddl_scopes) = build_syntax_folded_lines(&ddl_val, ddl_hint, &HashSet::new());
                 this.ddl_collapsed_scopes = ddl_scopes.into_iter().collect();
                 cx.notify();
             }))
@@ -7186,6 +7295,10 @@ impl DBSutraWorkspace {
                         this.customize_tab = CustomizeTab::Appearance;
                         cx.notify();
                     })))
+                    .child(self.subtab_button("ct-grid", "Grid & Types", self.customize_tab == CustomizeTab::DataGrid, cx.listener(|this, _, _, cx| {
+                        this.customize_tab = CustomizeTab::DataGrid;
+                        cx.notify();
+                    })))
                     .child(self.subtab_button("ct-font", "Fonts", self.customize_tab == CustomizeTab::Fonts, cx.listener(|this, _, _, cx| {
                         this.customize_tab = CustomizeTab::Fonts;
                         cx.notify();
@@ -7194,7 +7307,7 @@ impl DBSutraWorkspace {
                         this.customize_tab = CustomizeTab::Shortcuts;
                         cx.notify();
                     })))
-                    .child(self.subtab_button("ct-theme", "Theme Studio", self.customize_tab == CustomizeTab::ThemeStudio, cx.listener(|this, _, _, cx| {
+                    .child(self.subtab_button("ct-theme", "Themes", self.customize_tab == CustomizeTab::ThemeStudio, cx.listener(|this, _, _, cx| {
                         this.customize_tab = CustomizeTab::ThemeStudio;
                         cx.notify();
                     }))),
@@ -7233,7 +7346,6 @@ impl DBSutraWorkspace {
                     .child(div().pt_1().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("GEOMETRY, ROUNDING & PANEL GAPS"))
                     .child(self.slider_row("UI Font Size", format!("{:.1} px", self.prefs.ui_font_size), &self.ui_font_size_slider, theme))
                     .child(self.slider_row("Code & Grid Font", format!("{:.1} px", self.prefs.editor_font_size), &self.font_size_slider, theme))
-                    .child(self.slider_row("Grid Row Height", format!("{:.0} px", self.prefs.grid_row_height), &self.row_height_slider, theme))
                     .child(self.slider_row("Corner Rounding", format!("{:.0} px", self.prefs.border_radius), &self.radius_slider, theme))
                     .child(self.slider_row("Panel Gap", format!("{:.0} px", self.prefs.panel_gap), &self.panel_gap_slider, theme))
                     .child(self.slider_row(
@@ -7314,7 +7426,6 @@ impl DBSutraWorkspace {
                                 }),
                             )),
                     )
-                    .child(self.slider_row("Page Limit", format!("{} rows", self.prefs.page_size), &self.page_size_slider, theme))
                     .child(self.slider_row("Query Timeout", format!("{} s", self.prefs.query_timeout_secs), &self.timeout_slider, theme))
                     .child(self.slider_row(
                         "History Retain Limit",
@@ -7322,6 +7433,54 @@ impl DBSutraWorkspace {
                         &self.history_limit_slider,
                         theme,
                     ))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().child("Complete Details Explorer Tree"))
+                            .child(Switch::new("sw-explorer-detailed").with_size(Size::Small).checked(self.prefs.explorer_detailed).on_click(
+                                cx.listener(|this, checked, _, cx| {
+                                    this.prefs.explorer_detailed = *checked;
+                                    if this.prefs.explorer_detailed {
+                                        let ids: Vec<Uuid> = this.profiles.iter().map(|p| p.id).collect();
+                                        for cid in ids {
+                                            if this.expanded_nodes.contains(&format!("conn:{cid}")) {
+                                                this.expand_default_detailed_nodes(cid);
+                                            }
+                                        }
+                                    }
+                                    this.apply_preferences(cx);
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+
+                CustomizeTab::DataGrid => v_flex()
+                    .id("cust-grid-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .pb_6()
+                    .gap_2p5()
+                    .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("DATA GRID · LAYOUT & DISPLAY"))
+                    .child(self.slider_row("Grid Row Height", format!("{:.0} px", self.prefs.grid_row_height), &self.row_height_slider, theme))
+                    .child(self.slider_row("Page Limit", format!("{} rows", self.prefs.page_size), &self.page_size_slider, theme))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().child("Show Column Types in Header"))
+                            .child(
+                                Switch::new("sw-col-types")
+                                    .with_size(Size::Small)
+                                    .checked(self.prefs.show_column_types)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.prefs.show_column_types = *checked;
+                                        this.apply_preferences(cx);
+                                    })),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .justify_between()
@@ -7345,26 +7504,6 @@ impl DBSutraWorkspace {
                             .child(Switch::new("sw-null-badges").with_size(Size::Small).checked(self.prefs.show_null_badges).on_click(
                                 cx.listener(|this, checked, _, cx| {
                                     this.prefs.show_null_badges = *checked;
-                                    this.apply_preferences(cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_xs().child("Complete Details Explorer Tree"))
-                            .child(Switch::new("sw-explorer-detailed").with_size(Size::Small).checked(self.prefs.explorer_detailed).on_click(
-                                cx.listener(|this, checked, _, cx| {
-                                    this.prefs.explorer_detailed = *checked;
-                                    if this.prefs.explorer_detailed {
-                                        let ids: Vec<Uuid> = this.profiles.iter().map(|p| p.id).collect();
-                                        for cid in ids {
-                                            if this.expanded_nodes.contains(&format!("conn:{cid}")) {
-                                                this.expand_default_detailed_nodes(cid);
-                                            }
-                                        }
-                                    }
                                     this.apply_preferences(cx);
                                 }),
                             )),
@@ -7698,31 +7837,8 @@ impl DBSutraWorkspace {
                     .p_3()
                     .pb_6()
                     .gap_2()
-                    .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("THEME GALLERY"))
-                    .child(v_flex().gap_1().children(themes.into_iter().map(|t| {
-                        let active = t.id == self.prefs.active_theme_id;
-                        let tid = t.id.clone();
-                        h_flex()
-                            .id(SharedString::from(format!("theme-pick-{}", t.id)))
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .rounded(r_xs(cx))
-                            .bg(if active { theme.accent_muted } else { theme.bg_surface })
-                            .border_1()
-                            .border_color(if active { theme.accent } else { theme.border })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_theme(&tid, window, cx);
-                            }))
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(div().w(px(12.0)).h(px(12.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.bg_base)))
-                                    .child(div().w(px(12.0)).h(px(12.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.accent))),
-                            )
-                            .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(t.name))
-                    })))
+                    .child(self.render_theme_gallery_group("DARK & OLED DISPLAYS", &themes, true, theme, cx))
+                    .child(self.render_theme_gallery_group("LIGHT & DAYLIGHT DISPLAYS", &themes, false, theme, cx))
                     .child(div().pt_2().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("THEME CREATOR STUDIO (LIVE PREVIEW)"))
                     .child(
                         h_flex()
@@ -7776,6 +7892,82 @@ impl DBSutraWorkspace {
             .child(div().w(px(92.0)).text_xs().text_color(theme.text_secondary).child(label.to_string()))
             .child(div().w(px(16.0)).h(px(16.0)).rounded(r_xs(cx)).border_1().border_color(theme.border).bg(hex_hsla(&hex)))
             .child(div().flex_1().child(Input::new(input).with_size(Size::XSmall)))
+    }
+
+    fn render_theme_gallery_group(
+        &self,
+        heading: &str,
+        themes: &[DBSutraThemeSpec],
+        want_dark: bool,
+        theme: &ResolvedDBSutraTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_canonical = DBSutraThemeSpec::canonical_id(&self.prefs.active_theme_id);
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme.text_secondary)
+                    .child(heading.to_string()),
+            )
+            .children(themes.iter().filter(|t| t.is_dark == want_dark).cloned().map(|t| {
+                let active = t.id == self.prefs.active_theme_id || t.id == active_canonical;
+                let hint = t.situation_hint();
+                let tid = t.id.clone();
+                h_flex()
+                    .id(SharedString::from(format!("theme-pick-{}", t.id)))
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(r_xs(cx))
+                    .bg(if active { theme.accent_muted } else { theme.bg_surface })
+                    .border_1()
+                    .border_color(if active { theme.accent } else { theme.border })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.accent.opacity(0.6)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_theme(&tid, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .flex_none()
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).border_1().border_color(theme.border).bg(hex_hsla(&t.bg_base)))
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).border_1().border_color(theme.border).bg(hex_hsla(&t.bg_surface)))
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.border)))
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.accent))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(t.name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(r_xs(cx))
+                            .bg(theme.bg_base.opacity(0.65))
+                            .text_size(rems(0.66))
+                            .text_color(if active { theme.text_primary } else { theme.text_muted })
+                            .child(hint),
+                    )
+            }))
     }
 
     fn render_tools_and_extensions_panel(

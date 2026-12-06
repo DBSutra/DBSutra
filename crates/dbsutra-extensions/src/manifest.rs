@@ -184,6 +184,8 @@ pub struct UiPreferences {
     pub fonts_customized: bool,
     #[serde(default = "default_true")]
     pub pin_serial_column: bool,
+    #[serde(default = "default_true")]
+    pub show_column_types: bool,
     #[serde(default = "default_history_limit")]
     pub max_history_entries: usize,
     #[serde(default)]
@@ -203,7 +205,7 @@ fn default_history_limit() -> usize {
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
-            active_theme_id: "vscode-modern-dark".to_string(),
+            active_theme_id: "modern-dark".to_string(),
             layout_preset: "datagrip-studio".to_string(),
             ui_font_family: ".SystemUIFont".to_string(),
             mono_font_family: "JetBrains Mono".to_string(),
@@ -225,6 +227,7 @@ impl Default for UiPreferences {
             window_backdrop: "opaque".to_string(),
             fonts_customized: false,
             pin_serial_column: true,
+            show_column_types: true,
             max_history_entries: 200,
             explorer_detailed: false,
             grid_type_styles: GridTypeStyles::default(),

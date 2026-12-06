@@ -34,6 +34,7 @@ use crate::theme_bridge::{
 
 const GUTTER_WIDTH: f32 = 54.0;
 const HEADER_HEIGHT: f32 = 42.0;
+const COMPACT_HEADER_HEIGHT: f32 = 28.0;
 const SCROLLBAR_WIDTH: f32 = 16.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +61,8 @@ pub enum DataGridEvent {
     RefreshRequested,
     PageRequested(i32),
     PinSerialChanged(bool),
+    ShowColumnTypesChanged(bool),
+    OpenTypeStyleConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +174,7 @@ pub struct DataGridView {
     row_height: f32,
     show_null_badges: bool,
     pin_serial_column: bool,
+    show_column_types: bool,
     type_styles: GridTypeStyles,
     table_viewport_bounds: Option<Bounds<Pixels>>,
     is_dragging_selection: bool,
@@ -223,6 +227,7 @@ impl DataGridView {
         row_height: f32,
         show_null_badges: bool,
         pin_serial_column: bool,
+        show_column_types: bool,
         type_styles: GridTypeStyles,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -283,6 +288,7 @@ impl DataGridView {
             row_height,
             show_null_badges,
             pin_serial_column,
+            show_column_types,
             type_styles,
             table_viewport_bounds: None,
             is_dragging_selection: false,
@@ -320,6 +326,7 @@ impl DataGridView {
         row_height: f32,
         show_null_badges: bool,
         pin_serial_column: bool,
+        show_column_types: bool,
         type_styles: GridTypeStyles,
         cx: &mut Context<Self>,
     ) {
@@ -327,6 +334,7 @@ impl DataGridView {
         self.row_height = row_height;
         self.show_null_badges = show_null_badges;
         self.pin_serial_column = pin_serial_column;
+        self.show_column_types = show_column_types;
         self.type_styles = type_styles;
         cx.notify();
     }
@@ -2398,6 +2406,17 @@ impl Render for DataGridView {
                                 } else {
                                     pin_btn.ghost()
                                 };
+                                let types_btn = Button::new("grid-show-types")
+                                    .tab_stop(false)
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::Tag)
+                                    .label("Types")
+                                    .tooltip("Show or hide column data types in header");
+                                let types_btn = if self.show_column_types {
+                                    types_btn.outline()
+                                } else {
+                                    types_btn.ghost()
+                                };
                                 bar.child(
                                     Button::new("grid-add-row")
                                         .ghost()
@@ -2449,6 +2468,24 @@ impl Render for DataGridView {
                                     cx.emit(DataGridEvent::PinSerialChanged(pinned));
                                     cx.notify();
                                 })))
+                                .child(types_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_column_types = !this.show_column_types;
+                                    let show = this.show_column_types;
+                                    cx.emit(DataGridEvent::ShowColumnTypesChanged(show));
+                                    cx.notify();
+                                })))
+                                .child(
+                                    Button::new("grid-type-colors")
+                                        .ghost()
+                                        .tab_stop(false)
+                                        .with_size(Size::XSmall)
+                                        .icon(IconName::Palette)
+                                        .label("Type Colors")
+                                        .tooltip("Configure Data Grid column type colors and alignment")
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(DataGridEvent::OpenTypeStyleConfig);
+                                        })),
+                                )
                             })
                             .when(
                                 self.view_mode != ResultViewMode::Table
@@ -2756,7 +2793,7 @@ impl Render for DataGridView {
                                     .flex_1()
                                     .overflow_hidden()
                                     .justify_center()
-                                    .gap_0p5()
+                                    .when(self.show_column_types, |v| v.gap_0p5())
                                     .child(
                                         h_flex()
                                             .gap_1()
@@ -2809,16 +2846,22 @@ impl Render for DataGridView {
                                                 )
                                             }),
                                     )
-                                    .child({
-                                        let hdr_cat = classify_data_type(&meta.data_type, None);
-                                        let hdr_style = style_for_category(&self.type_styles, hdr_cat);
-                                        let hdr_col = resolve_grid_header_type_color(&hdr_style.color, &theme);
-                                        div()
-                                            .text_size(rems(0.72))
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(hdr_col)
-                                            .truncate()
-                                            .child(meta.data_type.clone())
+                                    .when(self.show_column_types, |v| {
+                                        v.child({
+                                            let hdr_cat = classify_data_type(&meta.data_type, None);
+                                            let hdr_style =
+                                                style_for_category(&self.type_styles, hdr_cat);
+                                            let hdr_col = resolve_grid_header_type_color(
+                                                &hdr_style.color,
+                                                &theme,
+                                            );
+                                            div()
+                                                .text_size(rems(0.72))
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(hdr_col)
+                                                .truncate()
+                                                .child(meta.data_type.clone())
+                                        })
                                     }),
                             )
                             // Thick invisible divider hit zone straddling the column right edge
@@ -2870,11 +2913,16 @@ impl Render for DataGridView {
                     })
                     .collect();
 
-                // Stacked 2-line DataGrip header with absolute horizontal positioning locked to uniform_list
+                let header_h = if self.show_column_types {
+                    HEADER_HEIGHT
+                } else {
+                    COMPACT_HEADER_HEIGHT
+                };
+                // Stacked DataGrid header with absolute horizontal positioning locked to uniform_list
                 let header_row = if pinned {
                     h_flex()
                         .w_full()
-                        .h(px(HEADER_HEIGHT))
+                        .h(px(header_h))
                         .flex_none()
                         .overflow_hidden()
                         .bg(theme.bg_header)
@@ -2904,7 +2952,7 @@ impl Render for DataGridView {
                     div()
                         .relative()
                         .w_full()
-                        .h(px(HEADER_HEIGHT))
+                        .h(px(header_h))
                         .flex_none()
                         .overflow_hidden()
                         .bg(theme.bg_header)
@@ -3486,7 +3534,7 @@ impl Render for DataGridView {
                         .child(
                             div()
                                 .absolute()
-                                .top(px(HEADER_HEIGHT))
+                                .top(px(header_h))
                                 .right_0()
                                 .bottom(px(SCROLLBAR_WIDTH))
                                 .w(px(SCROLLBAR_WIDTH))

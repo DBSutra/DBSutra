@@ -411,14 +411,51 @@ impl DockItem {
     ) {
         match self {
             Self::Tabs { view, items, .. } => {
-                items.push(panel.clone());
+                let target_name = panel.panel_name(cx);
+                let already_present = view.read(cx).panels.iter().any(|p| {
+                    p.view().entity_id() == panel.view().entity_id()
+                        || (!target_name.is_empty() && p.panel_name(cx) == target_name)
+                });
+                if !already_present {
+                    items.push(panel.clone());
+                }
                 view.update(cx, |tab_panel, cx| {
                     tab_panel.add_panel(panel, window, cx);
                 });
             }
             Self::Split { view, items, .. } => {
-                // Iter items to add panel to the first tabs
-                for item in items.into_iter() {
+                let mut live_tabs = Vec::new();
+                DockArea::collect_stack_tab_panels(view, cx, &mut live_tabs);
+                let adding_explorer = panel.panel_name(cx) == "DBSutraExplorerPanel";
+                let preferred_tp = if adding_explorer {
+                    live_tabs
+                        .iter()
+                        .find(|tp| {
+                            tp.read(cx)
+                                .panels
+                                .iter()
+                                .any(|p| p.panel_name(cx) == "DBSutraExplorerPanel")
+                        })
+                        .or_else(|| live_tabs.first())
+                } else {
+                    live_tabs
+                        .iter()
+                        .find(|tp| {
+                            let panels = &tp.read(cx).panels;
+                            !panels.is_empty()
+                                && !panels
+                                    .iter()
+                                    .all(|p| p.panel_name(cx) == "DBSutraExplorerPanel")
+                        })
+                        .or_else(|| live_tabs.first())
+                };
+                if let Some(tp) = preferred_tp {
+                    tp.update(cx, |tab_panel, cx| {
+                        tab_panel.add_panel(panel.clone(), window, cx);
+                    });
+                    return;
+                }
+                for item in items.iter() {
                     if let DockItem::Tabs { view, .. } = item {
                         view.update(cx, |tab_panel, cx| {
                             tab_panel.add_panel(panel.clone(), window, cx);
@@ -608,12 +645,30 @@ impl DockArea {
         self.focused_tab_panel
     }
 
-    fn collect_tab_panels_from(item: &DockItem, out: &mut Vec<Entity<TabPanel>>) {
+    fn collect_stack_tab_panels(
+        stack: &Entity<StackPanel>,
+        cx: &App,
+        out: &mut Vec<Entity<TabPanel>>,
+    ) {
+        for child in &stack.read(cx).panels {
+            if let Ok(tp) = child.view().downcast::<TabPanel>() {
+                out.push(tp);
+            } else if let Ok(sub_stack) = child.view().downcast::<StackPanel>() {
+                Self::collect_stack_tab_panels(&sub_stack, cx, out);
+            }
+        }
+    }
+
+    fn collect_tab_panels_from(item: &DockItem, cx: &App, out: &mut Vec<Entity<TabPanel>>) {
         match item {
             DockItem::Tabs { view, .. } => out.push(view.clone()),
-            DockItem::Split { items, .. } => {
-                for child in items {
-                    Self::collect_tab_panels_from(child, out);
+            DockItem::Split { view, items, .. } => {
+                let start_len = out.len();
+                Self::collect_stack_tab_panels(view, cx, out);
+                if out.len() == start_len {
+                    for child in items {
+                        Self::collect_tab_panels_from(child, cx, out);
+                    }
                 }
             }
             DockItem::Tiles { .. } | DockItem::Panel { .. } => {}
@@ -626,20 +681,20 @@ impl DockArea {
         if let Some(d) = &self.left_dock {
             let rd = d.read(cx);
             if rd.is_open() {
-                Self::collect_tab_panels_from(&rd.panel, &mut out);
+                Self::collect_tab_panels_from(&rd.panel, cx, &mut out);
             }
         }
-        Self::collect_tab_panels_from(&self.items, &mut out);
+        Self::collect_tab_panels_from(&self.items, cx, &mut out);
         if let Some(d) = &self.right_dock {
             let rd = d.read(cx);
             if rd.is_open() {
-                Self::collect_tab_panels_from(&rd.panel, &mut out);
+                Self::collect_tab_panels_from(&rd.panel, cx, &mut out);
             }
         }
         if let Some(d) = &self.bottom_dock {
             let rd = d.read(cx);
             if rd.is_open() {
-                Self::collect_tab_panels_from(&rd.panel, &mut out);
+                Self::collect_tab_panels_from(&rd.panel, cx, &mut out);
             }
         }
         out
@@ -1152,6 +1207,20 @@ impl DockArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target_name = panel.panel_name(cx);
+        for tp in self.all_tab_panels(cx) {
+            let existing_ix = tp.read(cx).panels.iter().position(|p| {
+                p.view().entity_id() == panel.view().entity_id()
+                    || (!target_name.is_empty() && p.panel_name(cx) == target_name)
+            });
+            if let Some(ix) = existing_ix {
+                tp.update(cx, |tp, cx| tp.set_active_ix(ix, window, cx));
+                self.focused_tab_panel = Some(tp.entity_id());
+                cx.notify();
+                return;
+            }
+        }
+
         let weak_self = cx.entity().downgrade();
         match placement {
             DockPlacement::Left => {
@@ -1198,6 +1267,61 @@ impl DockArea {
                     .add_panel(panel, &cx.entity().downgrade(), bounds, window, cx);
             }
         }
+    }
+
+    /// Add `panel` into the first existing live `TabPanel` containing one of `preferred_siblings`,
+    /// falling back to any non-Explorer `TabPanel` before falling back to `DockPlacement::Center`.
+    pub fn add_panel_with_preferred_siblings(
+        &mut self,
+        panel: Arc<dyn PanelView>,
+        preferred_siblings: &[&str],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_name = panel.panel_name(cx);
+        let tab_panels = self.all_tab_panels(cx);
+
+        for tp in &tab_panels {
+            let existing_ix = tp.read(cx).panels.iter().position(|p| {
+                p.view().entity_id() == panel.view().entity_id()
+                    || (!target_name.is_empty() && p.panel_name(cx) == target_name)
+            });
+            if let Some(ix) = existing_ix {
+                tp.update(cx, |tp, cx| tp.set_active_ix(ix, window, cx));
+                self.focused_tab_panel = Some(tp.entity_id());
+                cx.notify();
+                return;
+            }
+        }
+
+        if let Some(target_tp) = tab_panels.iter().find(|tp| {
+            tp.read(cx)
+                .panels
+                .iter()
+                .any(|p| preferred_siblings.contains(&p.panel_name(cx)))
+        }) {
+            target_tp.update(cx, |tp, cx| tp.add_panel(panel, window, cx));
+            self.focused_tab_panel = Some(target_tp.entity_id());
+            cx.notify();
+            return;
+        }
+
+        if target_name != "DBSutraExplorerPanel"
+            && let Some(fallback_tp) = tab_panels.iter().find(|tp| {
+                let panels = &tp.read(cx).panels;
+                !panels.is_empty()
+                    && !panels
+                        .iter()
+                        .all(|p| p.panel_name(cx) == "DBSutraExplorerPanel")
+            })
+        {
+            fallback_tp.update(cx, |tp, cx| tp.add_panel(panel, window, cx));
+            self.focused_tab_panel = Some(fallback_tp.entity_id());
+            cx.notify();
+            return;
+        }
+
+        self.add_panel(panel, DockPlacement::Center, None, window, cx);
     }
 
     /// Remove panel from the DockArea at the given placement.

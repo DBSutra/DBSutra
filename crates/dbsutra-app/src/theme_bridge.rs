@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn grid_type_styles_defaults_and_color_resolution_are_consistent() {
-        let theme = ResolvedDBSutraTheme::from_spec_with_opacity(DBSutraThemeSpec::vscode_modern_dark(), 1.0);
+        let theme = ResolvedDBSutraTheme::from_spec_with_opacity(DBSutraThemeSpec::modern_dark(), 1.0);
         let styles = GridTypeStyles::default();
         assert_eq!(style_for_category(&styles, DataTypeCategory::Numeric).align, GridTextAlign::Right);
         assert_eq!(style_for_category(&styles, DataTypeCategory::Boolean).align, GridTextAlign::Center);

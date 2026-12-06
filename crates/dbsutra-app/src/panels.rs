@@ -21,7 +21,7 @@ pub enum WorkspaceSection {
 }
 
 impl WorkspaceSection {
-    pub fn panel_id_name(self) -> &'static str {
+    pub const fn panel_id_name(self) -> &'static str {
         match self {
             Self::Explorer => "DBSutraExplorerPanel",
             Self::QueryEditor => "DBSutraQueryEditorPanel",
