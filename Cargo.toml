@@ -33,7 +33,7 @@ gpui-macros = "0.2.2"
 hex = "0.4"
 lsp-types = { version = "0.97", features = ["proposed"] }
 notify = "7.0.0"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rhai = { version = "1.27", features = ["sync", "serde"] }
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf", "metric_utf16"] }
 rust-i18n = "3"
