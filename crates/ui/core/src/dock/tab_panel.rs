@@ -793,7 +793,7 @@ impl TabPanel {
             }
 
             let title_style = panel.title_style(cx);
-            let bar_r = cx.theme().panel_radius.min(px(12.));
+            let bar_r = cx.theme().panel_radius.max(px(0.));
 
             return h_flex()
                 .justify_between()
@@ -1065,6 +1065,8 @@ impl TabPanel {
         v_flex()
             .id("active-panel")
             .flex_1()
+            .min_h_0()
+            .min_w_0()
             .bg(cx.theme().background)
             .rounded_bl(body_r)
             .rounded_br(body_r)
@@ -1078,6 +1080,8 @@ impl TabPanel {
                     .rounded_bl(body_r)
                     .rounded_br(body_r)
                     .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .child(
                         active_panel
                             .view()

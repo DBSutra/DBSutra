@@ -835,7 +835,7 @@ impl DockArea {
         false
     }
 
-    /// Switch tabs inside the currently focused `TabPanel` (Ctrl+Tab / Ctrl+Shift+Tab Chrome behavior).
+    /// Switch tabs inside the currently focused `TabPanel` (Ctrl+Tab / Ctrl+Shift+Tab behavior).
     pub fn switch_tab_in_focused_panel(
         &self,
         reverse: bool,
