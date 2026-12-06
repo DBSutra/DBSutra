@@ -6,13 +6,14 @@ use mongodb::{
     Client,
     bson::{Bson, Document, doc},
     options::ClientOptions,
+    results::CollectionType,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 use dbsutra_core::{
     CatalogSnapshot, ColumnInfo, ColumnMeta, ConnectionProfile, DatabaseInfo, EngineKind,
-    GridData, QueryResult, SchemaInfo, TableInfo, TableKind, TableRef, Value,
+    GridData, IndexInfo, QueryResult, SchemaInfo, TableInfo, TableKind, TableRef, Value,
 };
 
 use crate::driver::{DatabaseSession, ObjectKind};
@@ -106,98 +107,184 @@ impl DatabaseSession for MongoSession {
             .filter(|n| !matches!(n.as_str(), "local" | "config"))
             .collect();
 
-        // Phase 1: list all database collections concurrently
+        // Phase 1: list all database collections & views concurrently
         let coll_lists = futures::future::join_all(db_names.iter().map(|db_name| {
             let db = self.client.database(db_name);
             let name = db_name.clone();
             async move {
-                let colls = db.list_collection_names().await.unwrap_or_default();
-                (name, colls)
+                let specs: Vec<(String, TableKind)> = match db.list_collections().await {
+                    Ok(cursor) => {
+                        let items: Vec<mongodb::results::CollectionSpecification> =
+                            cursor.try_collect().await.unwrap_or_default();
+                        items
+                            .into_iter()
+                            .filter(|s| !s.name.starts_with("system."))
+                            .map(|s| {
+                                let kind = match s.collection_type {
+                                    CollectionType::View => TableKind::View,
+                                    _ => TableKind::Collection,
+                                };
+                                (s.name, kind)
+                            })
+                            .collect()
+                    }
+                    Err(_) => db
+                        .list_collection_names()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|n| !n.starts_with("system."))
+                        .map(|n| (n, TableKind::Collection))
+                        .collect(),
+                };
+                (name, specs)
             }
         }))
         .await;
 
-        // Phase 2: introspect collections in bounded concurrency (16 parallel slots instead of 2*N serial RTTs)
-        let mut jobs: Vec<(usize, String, String, bool)> = Vec::new();
+        // Phase 2: introspect collections & indexes in bounded concurrency
+        let mut jobs: Vec<(usize, String, String, TableKind, bool)> = Vec::new();
         let mut total_colls = 0usize;
-        for (db_ix, (db_name, colls)) in coll_lists.iter().enumerate() {
-            for coll_name in colls {
-                let sample_schema = total_colls < 64;
+        for (db_ix, (db_name, specs)) in coll_lists.iter().enumerate() {
+            for (coll_name, kind) in specs {
+                let sample_schema = total_colls < 64 && *kind == TableKind::Collection;
                 total_colls += 1;
-                jobs.push((db_ix, db_name.clone(), coll_name.clone(), sample_schema));
+                jobs.push((db_ix, db_name.clone(), coll_name.clone(), *kind, sample_schema));
             }
         }
 
         let client = self.client.clone();
         let introspected: Vec<(usize, TableInfo)> = futures::stream::StreamExt::buffer_unordered(
-            futures::stream::iter(jobs.into_iter().map(move |(db_ix, db_name, coll_name, do_sample)| {
-                let client = client.clone();
-                async move {
-                    let coll = client.database(&db_name).collection::<Document>(&coll_name);
-                    let est_fut = coll.estimated_document_count();
-                    let sample_fut = async {
-                        if do_sample {
-                            coll.find_one(doc! {})
-                                .max_time(std::time::Duration::from_millis(800))
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        }
-                    };
-                    let (est_res, sample) = tokio::join!(est_fut, sample_fut);
-                    let columns = sample
-                        .map(|doc| {
-                            doc.iter()
-                                .map(|(k, v)| ColumnInfo {
-                                    name: k.clone(),
-                                    data_type: bson_type_name(v).to_string(),
-                                    nullable: true,
-                                    default_value: None,
-                                    is_primary_key: k == "_id",
-                                    is_unique: k == "_id",
-                                    auto_increment: false,
-                                    comment: None,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (
-                        db_ix,
-                        TableInfo {
-                            schema: Some(db_name),
-                            name: coll_name,
-                            kind: TableKind::Collection,
-                            row_count_estimate: est_res.ok(),
-                            columns,
-                            indexes: Vec::new(),
-                            foreign_keys: Vec::new(),
-                            triggers: Vec::new(),
-                            ddl: None,
-                        },
-                    )
-                }
-            })),
+            futures::stream::iter(jobs.into_iter().map(
+                move |(db_ix, db_name, coll_name, kind, do_sample)| {
+                    let client = client.clone();
+                    async move {
+                        let coll = client.database(&db_name).collection::<Document>(&coll_name);
+                        let est_fut = async {
+                            if kind == TableKind::Collection {
+                                coll.estimated_document_count().await.ok()
+                            } else {
+                                None
+                            }
+                        };
+                        let sample_fut = async {
+                            if do_sample {
+                                coll.find_one(doc! {})
+                                    .max_time(std::time::Duration::from_millis(800))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            }
+                        };
+                        let idx_fut = async {
+                            if do_sample {
+                                match coll.list_indexes().await {
+                                    Ok(cursor) => cursor
+                                        .try_collect::<Vec<_>>()
+                                        .await
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|im| {
+                                            let cols: Vec<String> = im
+                                                .keys
+                                                .iter()
+                                                .map(|(k, v)| format!("{k}:{v}"))
+                                                .collect();
+                                            let opts = im.options.as_ref();
+                                            let name = opts
+                                                .and_then(|o| o.name.clone())
+                                                .unwrap_or_else(|| cols.join(", "));
+                                            let unique = opts.and_then(|o| o.unique).unwrap_or(false)
+                                                || name == "_id_";
+                                            let index_type = if opts
+                                                .and_then(|o| o.expire_after)
+                                                .is_some()
+                                            {
+                                                Some("TTL".to_string())
+                                            } else if unique {
+                                                Some("UNIQUE".to_string())
+                                            } else {
+                                                Some("BTREE".to_string())
+                                            };
+                                            IndexInfo {
+                                                name,
+                                                columns: cols,
+                                                unique,
+                                                index_type,
+                                            }
+                                        })
+                                        .collect(),
+                                    Err(_) => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        let (est_res, sample, indexes) = tokio::join!(est_fut, sample_fut, idx_fut);
+                        let columns = sample
+                            .map(|doc| {
+                                doc.iter()
+                                    .map(|(k, v)| ColumnInfo {
+                                        name: k.clone(),
+                                        data_type: bson_type_name(v).to_string(),
+                                        nullable: true,
+                                        default_value: None,
+                                        is_primary_key: k == "_id",
+                                        is_unique: k == "_id",
+                                        auto_increment: false,
+                                        comment: None,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (
+                            db_ix,
+                            TableInfo {
+                                schema: Some(db_name),
+                                name: coll_name,
+                                kind,
+                                row_count_estimate: est_res,
+                                columns,
+                                indexes,
+                                foreign_keys: Vec::new(),
+                                triggers: Vec::new(),
+                                ddl: None,
+                            },
+                        )
+                    }
+                },
+            )),
             16,
         )
         .collect::<Vec<_>>()
         .await;
 
-        let mut per_db: Vec<Vec<TableInfo>> = vec![Vec::new(); coll_lists.len()];
+        let mut per_db_colls: Vec<Vec<TableInfo>> = vec![Vec::new(); coll_lists.len()];
+        let mut per_db_views: Vec<Vec<TableInfo>> = vec![Vec::new(); coll_lists.len()];
         for (db_ix, tbl) in introspected {
-            if let Some(bucket) = per_db.get_mut(db_ix) {
+            if tbl.kind == TableKind::View {
+                if let Some(bucket) = per_db_views.get_mut(db_ix) {
+                    bucket.push(tbl);
+                }
+            } else if let Some(bucket) = per_db_colls.get_mut(db_ix) {
                 bucket.push(tbl);
             }
         }
         let mut databases = Vec::with_capacity(coll_lists.len());
-        for ((db_name, _), mut tables) in coll_lists.into_iter().zip(per_db.into_iter()) {
+        for ((db_name, _), (mut tables, mut views)) in coll_lists
+            .into_iter()
+            .zip(per_db_colls.into_iter().zip(per_db_views.into_iter()))
+        {
             tables.sort_by(|a, b| a.name.cmp(&b.name));
+            views.sort_by(|a, b| a.name.cmp(&b.name));
             databases.push(DatabaseInfo {
                 name: db_name.clone(),
                 schemas: vec![SchemaInfo {
                     name: db_name,
                     tables,
+                    views,
                     ..Default::default()
                 }],
                 ..Default::default()

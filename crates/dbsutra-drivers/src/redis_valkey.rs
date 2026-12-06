@@ -90,6 +90,12 @@ impl DatabaseSession for RedisValkeySession {
             .await
             .unwrap_or_default();
 
+        let info_ks: String = redis::cmd("INFO")
+            .arg("keyspace")
+            .query_async(&mut *conn)
+            .await
+            .unwrap_or_default();
+
         let is_valkey = info_str.contains("valkey_version") || self.engine == EngineKind::Valkey;
         let version = info_str
             .lines()
@@ -108,46 +114,100 @@ impl DatabaseSession for RedisValkeySession {
             .await
             .unwrap_or((0, Vec::new()));
 
-        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for key in keys {
+        let mut types_pipe = redis::pipe();
+        let typed_count = keys.len().min(80);
+        for key in &keys[..typed_count] {
+            types_pipe.cmd("TYPE").arg(key);
+        }
+        let key_types_res: Vec<String> = if typed_count > 0 {
+            types_pipe.query_async(&mut *conn).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut grouped: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (ix, key) in keys.into_iter().enumerate() {
             let prefix = key
                 .split_once(':')
                 .map(|(p, _)| format!("{p}:*"))
                 .unwrap_or_else(|| "(root)".to_string());
-            grouped.entry(prefix).or_default().push(key);
+            let ktype = key_types_res
+                .get(ix)
+                .map(|t| t.trim().to_ascii_uppercase())
+                .filter(|t| !t.is_empty() && t != "NONE")
+                .unwrap_or_else(|| "KEY".to_string());
+            grouped.entry(prefix).or_default().push((key, ktype));
         }
 
-        let key_namespaces = grouped
+        let key_namespaces: Vec<KeyNamespaceInfo> = grouped
             .into_iter()
-            .map(|(prefix, sample_keys)| {
-                let count = sample_keys.len();
+            .map(|(prefix, items)| {
+                let count = items.len();
+                let mut sample_keys = Vec::with_capacity(count);
+                let mut key_types = Vec::with_capacity(count);
+                for (k, t) in items {
+                    sample_keys.push(k);
+                    key_types.push(t);
+                }
                 KeyNamespaceInfo {
                     prefix,
                     sample_keys,
                     estimated_count: count,
+                    key_types,
                 }
             })
             .collect();
 
+        let active_db = format!(
+            "db{}",
+            if self.database.is_empty() {
+                "0"
+            } else {
+                self.database.as_str()
+            }
+        );
+
+        let mut databases = vec![DatabaseInfo {
+            name: active_db.clone(),
+            schemas: vec![SchemaInfo {
+                name: "keyspace".to_string(),
+                key_namespaces,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        for line in info_ks.lines() {
+            if let Some((db_name, rest)) = line.split_once(':')
+                && db_name.starts_with("db")
+                && db_name != active_db
+            {
+                let count_hint = rest
+                    .split(',')
+                    .find_map(|part| part.strip_prefix("keys="))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                databases.push(DatabaseInfo {
+                    name: db_name.trim().to_string(),
+                    schemas: vec![SchemaInfo {
+                        name: "keyspace".to_string(),
+                        key_namespaces: vec![KeyNamespaceInfo {
+                            prefix: format!("{db_name} ({count_hint} keys)"),
+                            sample_keys: Vec::new(),
+                            estimated_count: count_hint,
+                            key_types: Vec::new(),
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+        }
+
         Ok(CatalogSnapshot {
             server_version: version,
             server_product: if is_valkey { "Valkey" } else { "Redis" }.to_string(),
-            databases: vec![DatabaseInfo {
-                name: format!(
-                    "db{}",
-                    if self.database.is_empty() {
-                        "0"
-                    } else {
-                        self.database.as_str()
-                    }
-                ),
-                schemas: vec![SchemaInfo {
-                    name: "keyspace".to_string(),
-                    key_namespaces,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
+            databases,
             ..Default::default()
         })
     }

@@ -305,13 +305,14 @@ impl ExtensionHost {
     }
 
     pub fn theme_by_id(&self, id: &str) -> DBSutraThemeSpec {
+        let canonical = DBSutraThemeSpec::canonical_id(id);
         let guard = self.state.lock();
         guard
             .themes
             .iter()
-            .find(|t| t.id == id)
+            .find(|t| t.id == id || t.id == canonical)
             .cloned()
-            .unwrap_or_else(DBSutraThemeSpec::darcula)
+            .unwrap_or_else(DBSutraThemeSpec::modern_dark)
     }
 
     pub fn snippets_for_autocomplete(&self) -> Vec<(String, String, String)> {

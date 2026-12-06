@@ -1,6 +1,10 @@
 use gpui::{App, Hsla, Keystroke, Rgba, SharedString, Window, WindowBackgroundAppearance, px};
-use dbsutra_extensions::{KeymapConfig, UiPreferences, DBSutraThemeSpec, parse_hex_color_rgba};
-use dbsutra_ui::{Theme, ThemeMode, scroll::ScrollbarShow};
+use dbsutra_core::{EngineKind, EnvironmentTag, Value};
+use dbsutra_extensions::{
+    DBSutraThemeSpec, GridTypeStyle, GridTypeStyles, KeymapConfig, UiPreferences,
+    parse_hex_color_rgba,
+};
+use dbsutra_ui::{IconName, Theme, ThemeMode, scroll::ScrollbarShow};
 
 /// Global live keymap synced from `ExtensionHost` so every panel & grid
 /// honors user-customized keyboard shortcuts and renders accurate hints.
@@ -181,7 +185,7 @@ impl ResolvedDBSutraTheme {
         let base_alpha = bg_opacity.clamp(0.0, 1.0);
         // Proportional scaling so lowering opacity to 0% yields full clear transparency,
         // while keeping headers/sidebar subtly distinguishable over wallpaper.
-        let chrome_alpha = (base_alpha * 1.18).clamp(0.0, 1.0);
+        let bar_alpha = (base_alpha * 1.18).clamp(0.0, 1.0);
         let surface_alpha = (base_alpha * 1.08).clamp(0.0, 1.0);
         let elevated_alpha = if base_alpha >= 0.995 {
             1.0
@@ -190,10 +194,10 @@ impl ResolvedDBSutraTheme {
         };
         Self {
             bg_base: with_opacity(hex_hsla(&spec.bg_base), base_alpha),
-            bg_sidebar: with_opacity(hex_hsla(&spec.bg_sidebar), chrome_alpha),
+            bg_sidebar: with_opacity(hex_hsla(&spec.bg_sidebar), bar_alpha),
             bg_surface: with_opacity(hex_hsla(&spec.bg_surface), surface_alpha),
             bg_elevated: with_opacity(hex_hsla(&spec.bg_elevated), elevated_alpha),
-            bg_header: with_opacity(hex_hsla(&spec.bg_header), chrome_alpha),
+            bg_header: with_opacity(hex_hsla(&spec.bg_header), bar_alpha),
             bg_row_alt: with_opacity(hex_hsla(&spec.bg_row_alt), base_alpha),
             border: hex_hsla(&spec.border),
             accent: hex_hsla(&spec.accent),
@@ -212,6 +216,230 @@ impl ResolvedDBSutraTheme {
             danger: hex_hsla(&spec.danger),
         }
     }
+}
+
+pub fn engine_icon(engine: &EngineKind) -> IconName {
+    match engine {
+        EngineKind::PostgreSql => IconName::DbPostgreSql,
+        EngineKind::MySql => IconName::DbMySql,
+        EngineKind::MariaDb => IconName::DbMariaDb,
+        EngineKind::Sqlite => IconName::DbSqlite,
+        EngineKind::LibSql => IconName::DbLibSql,
+        EngineKind::DuckDb => IconName::DbDuckDb,
+        EngineKind::MongoDb => IconName::DbMongoDb,
+        EngineKind::Redis => IconName::DbRedis,
+        EngineKind::Valkey => IconName::DbValkey,
+        EngineKind::ClickHouse => IconName::DbClickHouse,
+        EngineKind::SqlServer => IconName::DbSqlServer,
+        EngineKind::External(_) => IconName::Puzzle,
+    }
+}
+
+pub fn engine_color(engine: &EngineKind) -> Hsla {
+    hex_hsla(engine.accent_hex())
+}
+
+pub fn environment_color(tag: EnvironmentTag, theme: &ResolvedDBSutraTheme) -> Hsla {
+    match tag {
+        EnvironmentTag::Local => theme.text_muted,
+        EnvironmentTag::Development => hex_hsla("#3B82F6"),
+        EnvironmentTag::Staging => theme.warning,
+        EnvironmentTag::Production => theme.danger,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataTypeCategory {
+    Numeric,
+    Boolean,
+    Text,
+    Temporal,
+    Identifier,
+    Structured,
+    Binary,
+}
+
+impl DataTypeCategory {
+    pub fn all() -> &'static [DataTypeCategory] {
+        &[
+            DataTypeCategory::Numeric,
+            DataTypeCategory::Boolean,
+            DataTypeCategory::Text,
+            DataTypeCategory::Temporal,
+            DataTypeCategory::Identifier,
+            DataTypeCategory::Structured,
+            DataTypeCategory::Binary,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            DataTypeCategory::Numeric => "Numbers (Int / Decimal)",
+            DataTypeCategory::Boolean => "Boolean",
+            DataTypeCategory::Text => "Text / Varchar",
+            DataTypeCategory::Temporal => "Date & Time",
+            DataTypeCategory::Identifier => "UUID / ObjectId",
+            DataTypeCategory::Structured => "JSON / Document",
+            DataTypeCategory::Binary => "Binary / Bytes",
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            DataTypeCategory::Numeric => "numeric",
+            DataTypeCategory::Boolean => "boolean",
+            DataTypeCategory::Text => "text",
+            DataTypeCategory::Temporal => "temporal",
+            DataTypeCategory::Identifier => "identifier",
+            DataTypeCategory::Structured => "structured",
+            DataTypeCategory::Binary => "binary",
+        }
+    }
+}
+
+pub const GRID_COLOR_PRESETS: &[(&str, &str, &str)] = &[
+    ("auto", "Auto", "#E5E7EB"),
+    ("cyan", "Cyan", "#06B6D4"),
+    ("blue", "Blue", "#3B82F6"),
+    ("emerald", "Emerald", "#10B981"),
+    ("amber", "Amber", "#F59E0B"),
+    ("purple", "Violet", "#8B5CF6"),
+    ("pink", "Pink", "#EC4899"),
+    ("red", "Coral", "#EF4444"),
+    ("muted", "Muted", "#94A3B8"),
+];
+
+pub fn classify_data_type(type_name: &str, value_hint: Option<&Value>) -> DataTypeCategory {
+    if let Some(val) = value_hint {
+        match val {
+            Value::I64(_) | Value::F64(_) | Value::Decimal(_) => return DataTypeCategory::Numeric,
+            Value::Bool(_) => return DataTypeCategory::Boolean,
+            Value::Json(_) => return DataTypeCategory::Structured,
+            Value::Bytes(_) => return DataTypeCategory::Binary,
+            Value::Uuid(_) => return DataTypeCategory::Identifier,
+            Value::DateTime(_) => return DataTypeCategory::Temporal,
+            Value::Null | Value::Text(_) => {}
+        }
+    }
+
+    let lower = type_name.to_ascii_lowercase();
+    if lower.contains("uuid") || lower.contains("objectid") || lower == "oid" || lower.contains("ulid") {
+        DataTypeCategory::Identifier
+    } else if lower.contains("bool") || lower == "bit" {
+        DataTypeCategory::Boolean
+    } else if lower.contains("json")
+        || lower.contains("document")
+        || lower.contains("bson")
+        || lower.contains("array")
+        || lower.contains("map(")
+        || lower.contains("tuple")
+        || lower.contains("struct")
+        || lower.contains("variant")
+    {
+        DataTypeCategory::Structured
+    } else if lower.contains("byte")
+        || lower.contains("blob")
+        || lower.contains("binary")
+        || lower.contains("bindata")
+    {
+        DataTypeCategory::Binary
+    } else if lower.contains("time")
+        || lower.contains("date")
+        || lower.contains("interval")
+        || lower == "year"
+    {
+        DataTypeCategory::Temporal
+    } else if lower.contains("int")
+        || lower.contains("float")
+        || lower.contains("double")
+        || lower.contains("dec")
+        || lower.contains("num")
+        || lower.contains("real")
+        || lower.contains("serial")
+        || lower.contains("money")
+    {
+        DataTypeCategory::Numeric
+    } else {
+        DataTypeCategory::Text
+    }
+}
+
+pub fn style_for_category(styles: &GridTypeStyles, cat: DataTypeCategory) -> &GridTypeStyle {
+    match cat {
+        DataTypeCategory::Numeric => &styles.numeric,
+        DataTypeCategory::Boolean => &styles.boolean,
+        DataTypeCategory::Text => &styles.text,
+        DataTypeCategory::Temporal => &styles.temporal,
+        DataTypeCategory::Identifier => &styles.identifier,
+        DataTypeCategory::Structured => &styles.structured,
+        DataTypeCategory::Binary => &styles.binary,
+    }
+}
+
+pub fn style_for_category_mut(
+    styles: &mut GridTypeStyles,
+    cat: DataTypeCategory,
+) -> &mut GridTypeStyle {
+    match cat {
+        DataTypeCategory::Numeric => &mut styles.numeric,
+        DataTypeCategory::Boolean => &mut styles.boolean,
+        DataTypeCategory::Text => &mut styles.text,
+        DataTypeCategory::Temporal => &mut styles.temporal,
+        DataTypeCategory::Identifier => &mut styles.identifier,
+        DataTypeCategory::Structured => &mut styles.structured,
+        DataTypeCategory::Binary => &mut styles.binary,
+    }
+}
+
+pub fn resolve_grid_color(token: &str, theme: &ResolvedDBSutraTheme) -> Hsla {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => theme.text_primary,
+        "muted" => theme.text_secondary,
+        "cyan" => hex_hsla("#22D3EE"),
+        "blue" => hex_hsla("#60A5FA"),
+        "emerald" | "green" => hex_hsla("#34D399"),
+        "amber" | "yellow" => hex_hsla("#FBBF24"),
+        "purple" | "violet" => hex_hsla("#A78BFA"),
+        "pink" => hex_hsla("#F472B6"),
+        "red" | "coral" => hex_hsla("#F87171"),
+        other => hex_hsla(other),
+    }
+}
+
+pub fn resolve_grid_header_type_color(token: &str, theme: &ResolvedDBSutraTheme) -> Hsla {
+    if token.trim().eq_ignore_ascii_case("auto") || token.trim().is_empty() {
+        theme.text_muted
+    } else {
+        resolve_grid_color(token, theme)
+    }
+}
+
+pub fn column_type_visual(
+    type_name: &str,
+    is_pk: bool,
+    theme: &ResolvedDBSutraTheme,
+    styles: &GridTypeStyles,
+) -> (IconName, Hsla) {
+    if is_pk {
+        return (IconName::KeyRound, theme.warning);
+    }
+    let cat = classify_data_type(type_name, None);
+    let icon = match cat {
+        DataTypeCategory::Numeric => IconName::Hash,
+        DataTypeCategory::Boolean => IconName::Check,
+        DataTypeCategory::Text => IconName::Columns3,
+        DataTypeCategory::Temporal => IconName::Clock,
+        DataTypeCategory::Identifier => IconName::Tag,
+        DataTypeCategory::Structured => IconName::Braces,
+        DataTypeCategory::Binary => IconName::File,
+    };
+    let st = style_for_category(styles, cat);
+    let col = if st.color.eq_ignore_ascii_case("auto") {
+        hex_hsla("#06B6D4")
+    } else {
+        resolve_grid_color(&st.color, theme)
+    };
+    (icon, col)
 }
 
 pub fn hex_hsla(hex: &str) -> Hsla {
@@ -271,8 +499,9 @@ pub fn apply_theme_and_prefs(spec: &DBSutraThemeSpec, prefs: &UiPreferences, cx:
         theme.colors.primary_hover = resolved.selection_border;
         theme.colors.primary_active = resolved.selection_bg;
         theme.colors.primary_foreground = hex_hsla("#FFFFFF");
-        theme.colors.secondary = resolved.bg_elevated;
+        theme.colors.secondary = resolved.bg_surface;
         theme.colors.secondary_hover = resolved.bg_header;
+        theme.colors.secondary_active = resolved.selection_bg;
         theme.colors.secondary_foreground = resolved.text_primary;
         theme.colors.muted = resolved.bg_surface;
         theme.colors.muted_foreground = resolved.text_muted;
@@ -308,4 +537,64 @@ pub fn apply_theme_and_prefs(spec: &DBSutraThemeSpec, prefs: &UiPreferences, cx:
         std::sync::Arc::make_mut(&mut theme.highlight_theme).style.editor_background = None;
     }
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbsutra_extensions::{DBSutraThemeSpec, GridTextAlign};
+
+    #[test]
+    fn classify_data_type_covers_sql_bson_and_value_hints() {
+        assert_eq!(classify_data_type("int8", None), DataTypeCategory::Numeric);
+        assert_eq!(classify_data_type("Decimal128", None), DataTypeCategory::Numeric);
+        assert_eq!(classify_data_type("boolean", None), DataTypeCategory::Boolean);
+        assert_eq!(classify_data_type("timestamptz", None), DataTypeCategory::Temporal);
+        assert_eq!(classify_data_type("ObjectId", None), DataTypeCategory::Identifier);
+        assert_eq!(classify_data_type("jsonb", None), DataTypeCategory::Structured);
+        assert_eq!(classify_data_type("Document", None), DataTypeCategory::Structured);
+        assert_eq!(classify_data_type("bytea", None), DataTypeCategory::Binary);
+        assert_eq!(classify_data_type("varchar", None), DataTypeCategory::Text);
+
+        // Runtime Value hint sharpens ambiguous/dynamic columns (SQLite / Mongo / Variant)
+        assert_eq!(
+            classify_data_type("ANY", Some(&Value::I64(42))),
+            DataTypeCategory::Numeric
+        );
+        assert_eq!(
+            classify_data_type("ANY", Some(&Value::Bool(true))),
+            DataTypeCategory::Boolean
+        );
+        assert_eq!(
+            classify_data_type("TEXT", Some(&Value::Json("{\"k\":1}".into()))),
+            DataTypeCategory::Structured
+        );
+    }
+
+    #[test]
+    fn grid_type_styles_defaults_and_color_resolution_are_consistent() {
+        let theme = ResolvedDBSutraTheme::from_spec_with_opacity(DBSutraThemeSpec::modern_dark(), 1.0);
+        let styles = GridTypeStyles::default();
+        assert_eq!(style_for_category(&styles, DataTypeCategory::Numeric).align, GridTextAlign::Right);
+        assert_eq!(style_for_category(&styles, DataTypeCategory::Boolean).align, GridTextAlign::Center);
+        assert_eq!(style_for_category(&styles, DataTypeCategory::Text).align, GridTextAlign::Left);
+
+        assert_eq!(resolve_grid_color("auto", &theme), theme.text_primary);
+        assert_eq!(resolve_grid_header_type_color("auto", &theme), theme.text_muted);
+        assert_eq!(resolve_grid_header_type_color("cyan", &theme), hex_hsla("#22D3EE"));
+    }
+
+    #[test]
+    fn engine_visuals_map_every_builtin_engine() {
+        for eng in EngineKind::all_builtin() {
+            let _ = engine_icon(eng);
+            let _ = engine_color(eng);
+            assert!(eng.accent_hex().starts_with('#'));
+        }
+        assert!(!EngineKind::MongoDb.explorer_uses_schemas());
+        assert!(!EngineKind::MySql.explorer_uses_schemas());
+        assert!(EngineKind::PostgreSql.explorer_uses_schemas());
+        assert_eq!(EngineKind::MongoDb.object_collection_term(), "Collections");
+        assert_eq!(EngineKind::Redis.object_collection_term(), "Keyspaces");
+    }
 }

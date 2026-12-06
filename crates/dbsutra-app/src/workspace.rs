@@ -23,8 +23,8 @@ use dbsutra_core::{
 };
 use dbsutra_drivers::{ConnectionManager, ObjectKind, extract_first_statement};
 use dbsutra_extensions::{
-    ExtensionHost, KeymapConfig, SHORTCUT_DESCRIPTORS, ShortcutCategory, UiPreferences,
-    canonical_from_event_with_ctrl,
+    DBSutraThemeSpec, ExtensionHost, GridTextAlign, GridTypeStyles, KeymapConfig,
+    SHORTCUT_DESCRIPTORS, ShortcutCategory, UiPreferences, canonical_from_event_with_ctrl,
 };
 use dbsutra_ui::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Size, TitleBar,
@@ -52,8 +52,10 @@ use crate::structured_viewer::{
     build_json_tree_lines, build_syntax_folded_lines, render_fold_line_row,
 };
 use crate::theme_bridge::{
-    GlobalKeymap, ResolvedDBSutraTheme, apply_theme_and_prefs, hex_hsla, primary_mod_held,
-    r_lg, r_md, r_pill, r_sm, r_xs, shortcut_label, shortcut_matches, sync_window_backdrop,
+    DataTypeCategory, GRID_COLOR_PRESETS, GlobalKeymap, ResolvedDBSutraTheme,
+    apply_theme_and_prefs, column_type_visual, engine_color, engine_icon, environment_color,
+    hex_hsla, primary_mod_held, r_lg, r_md, r_pill, r_sm, r_xs, shortcut_label, shortcut_matches,
+    style_for_category, style_for_category_mut, sync_window_backdrop,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +76,7 @@ struct QueryTab {
     title: String,
     connection_id: Option<Uuid>,
     table_context: Option<(Uuid, Option<String>, String)>,
+    file_path: Option<PathBuf>,
     engine: EngineKind,
     editor: Entity<InputState>,
     grid: Entity<DataGridView>,
@@ -137,6 +140,7 @@ struct SearchCandidate {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CustomizeTab {
     Appearance,
+    DataGrid,
     Fonts,
     Shortcuts,
     ThemeStudio,
@@ -920,15 +924,51 @@ impl DBSutraWorkspace {
         cx.notify();
     }
 
+    fn preferred_siblings_for(section: WorkspaceSection) -> &'static [&'static str] {
+        match section {
+            WorkspaceSection::Explorer => const { &[WorkspaceSection::Explorer.panel_id_name()] },
+            WorkspaceSection::QueryEditor => const {
+                &[
+                    WorkspaceSection::QueryEditor.panel_id_name(),
+                    WorkspaceSection::Ddl.panel_id_name(),
+                    WorkspaceSection::Tools.panel_id_name(),
+                ]
+            },
+            WorkspaceSection::DataGrid
+            | WorkspaceSection::SqlDiff
+            | WorkspaceSection::Plan
+            | WorkspaceSection::History => const {
+                &[
+                    WorkspaceSection::DataGrid.panel_id_name(),
+                    WorkspaceSection::SqlDiff.panel_id_name(),
+                    WorkspaceSection::Plan.panel_id_name(),
+                    WorkspaceSection::History.panel_id_name(),
+                ]
+            },
+            WorkspaceSection::Inspector
+            | WorkspaceSection::Ddl
+            | WorkspaceSection::Customize
+            | WorkspaceSection::Tools => const {
+                &[
+                    WorkspaceSection::Inspector.panel_id_name(),
+                    WorkspaceSection::Ddl.panel_id_name(),
+                    WorkspaceSection::Customize.panel_id_name(),
+                    WorkspaceSection::Tools.panel_id_name(),
+                ]
+            },
+        }
+    }
+
     pub fn reveal_section(&self, section: WorkspaceSection, window: &mut Window, cx: &mut Context<Self>) {
         let name = section.panel_id_name();
         let panel = self.dock_panels.get(name).cloned();
+        let siblings = Self::preferred_siblings_for(section);
         self.dock_area.update(cx, |area, cx| {
-            if !area.focus_panel_by_name(name, window, cx) {
-                if let Some(panel) = panel {
-                    area.add_panel(panel, DockPlacement::Center, None, window, cx);
-                    area.focus_panel_by_name(name, window, cx);
-                }
+            if !area.focus_panel_by_name(name, window, cx)
+                && let Some(panel) = panel
+            {
+                area.add_panel_with_preferred_siblings(panel, siblings, window, cx);
+                area.focus_panel_by_name(name, window, cx);
             }
         });
         if matches!(section, WorkspaceSection::QueryEditor | WorkspaceSection::DataGrid)
@@ -946,12 +986,13 @@ impl DBSutraWorkspace {
     ) {
         let name = section.panel_id_name();
         let panel = self.dock_panels.get(name).cloned();
+        let siblings = Self::preferred_siblings_for(section);
         let prev_focus = window.focused(cx);
         self.dock_area.update(cx, |area, cx| {
             if !area.reveal_panel_preserving_focus(name, window, cx)
                 && let Some(panel) = panel
             {
-                area.add_panel(panel, DockPlacement::Center, None, window, cx);
+                area.add_panel_with_preferred_siblings(panel, siblings, window, cx);
                 area.reveal_panel_preserving_focus(name, window, cx);
             }
         });
@@ -1031,6 +1072,8 @@ impl DBSutraWorkspace {
                 prefs.grid_row_height,
                 prefs.show_null_badges,
                 prefs.pin_serial_column,
+                prefs.show_column_types,
+                prefs.grid_type_styles.clone(),
                 window,
                 cx,
             )
@@ -1122,6 +1165,20 @@ impl DBSutraWorkspace {
                     };
                     this.apply_preferences(cx);
                 }
+                DataGridEvent::ShowColumnTypesChanged(show) => {
+                    this.prefs.show_column_types = *show;
+                    this.status_notice = if *show {
+                        "Showing column data types in Data Grid headers.".to_string()
+                    } else {
+                        "Hid column data types from Data Grid headers.".to_string()
+                    };
+                    this.apply_preferences(cx);
+                }
+                DataGridEvent::OpenTypeStyleConfig => {
+                    this.customize_tab = CustomizeTab::DataGrid;
+                    this.reveal_section(WorkspaceSection::Customize, window, cx);
+                    cx.notify();
+                }
             }
         }));
 
@@ -1131,6 +1188,7 @@ impl DBSutraWorkspace {
             title: title.into(),
             connection_id,
             table_context: None,
+            file_path: None,
             engine,
             editor,
             grid,
@@ -1290,8 +1348,18 @@ impl DBSutraWorkspace {
             let row_h = self.prefs.grid_row_height;
             let show_null = self.prefs.show_null_badges;
             let pin_serial = self.prefs.pin_serial_column;
+            let show_types = self.prefs.show_column_types;
+            let type_styles = self.prefs.grid_type_styles.clone();
             tab.grid.update(cx, |g, cx| {
-                g.set_theme_and_metrics(theme, row_h, show_null, pin_serial, cx);
+                g.set_theme_and_metrics(
+                    theme,
+                    row_h,
+                    show_null,
+                    pin_serial,
+                    show_types,
+                    type_styles,
+                    cx,
+                );
             });
         }
     }
@@ -1759,7 +1827,7 @@ impl DBSutraWorkspace {
             if !area.reveal_panel_preserving_focus(ex_name, window, cx)
                 && let Some(p) = ex_panel
             {
-                area.add_panel(p, DockPlacement::Center, None, window, cx);
+                area.add_panel_with_preferred_siblings(p, &[ex_name], window, cx);
                 area.reveal_panel_preserving_focus(ex_name, window, cx);
             }
         });
@@ -1833,6 +1901,16 @@ impl DBSutraWorkspace {
         cx.notify();
     }
 
+    fn find_table_tab_ix(&self, conn_id: Uuid, schema: &Option<String>, tname: &str) -> Option<usize> {
+        self.tabs.iter().rposition(|t| {
+            matches!(
+                &t.table_context,
+                Some((cid, sc, tn))
+                    if *cid == conn_id && tn == tname && (sc == schema || sc.is_none() || schema.is_none())
+            )
+        })
+    }
+
     fn open_table_data(
         &mut self,
         conn_id: Uuid,
@@ -1856,24 +1934,28 @@ impl DBSutraWorkspace {
                     .map(|p| p.engine.clone())
                     .unwrap_or(EngineKind::Sqlite);
                 self.status_notice = format!("Showing cached {tname} while connecting...");
-                let mut tab = Self::build_tab(
-                    format!("{} ({})", tname, eng.short_badge()),
-                    Some(conn_id),
-                    eng.clone(),
-                    "",
-                    &self.theme,
-                    &self.prefs,
-                    &self.completion_provider,
-                    window,
-                    cx,
-                );
-                tab.table_context = Some(cache_key);
-                tab.grid.update(cx, |g, cx| {
+                let target_ix = if let Some(ix) = self.find_table_tab_ix(conn_id, &schema, &tname) {
+                    ix
+                } else {
+                    let mut tab = Self::build_tab(
+                        format!("{} ({})", tname, eng.short_badge()),
+                        Some(conn_id),
+                        eng.clone(),
+                        "",
+                        &self.theme,
+                        &self.prefs,
+                        &self.completion_provider,
+                        window,
+                        cx,
+                    );
+                    tab.table_context = Some(cache_key);
+                    self.tabs.push(tab);
+                    self.tabs.len() - 1
+                };
+                self.tabs[target_ix].grid.update(cx, |g, cx| {
                     g.set_result_with_fks(eng, entry.result, entry.fks, cx);
                 });
-                self.tabs.push(tab);
-                let ix = self.tabs.len() - 1;
-                self.activate_console_tab(ix, true, window, cx);
+                self.activate_console_tab(target_ix, true, window, cx);
                 self.reveal_section(WorkspaceSection::DataGrid, window, cx);
             }
             self.connect_profile(conn_id, false, window, cx);
@@ -1887,13 +1969,7 @@ impl DBSutraWorkspace {
         self.active_table_context = Some((conn_id, schema.clone(), tname.clone()));
 
         // Reuse the latest existing console tab for this table & scroll smoothly into view
-        let existing_ix = self.tabs.iter().rposition(|t| {
-            matches!(
-                &t.table_context,
-                Some((cid, sc, tn))
-                    if *cid == conn_id && tn == &tname && (*sc == schema || sc.is_none() || schema.is_none())
-            )
-        });
+        let existing_ix = self.find_table_tab_ix(conn_id, &schema, &tname);
         let target_ix = if let Some(ix) = existing_ix {
             self.reveal_section(WorkspaceSection::QueryEditor, window, cx);
             self.activate_console_tab(ix, true, window, cx);
@@ -2178,6 +2254,17 @@ impl DBSutraWorkspace {
     }
 
     fn open_file_in_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(existing_ix) = self
+            .tabs
+            .iter()
+            .rposition(|t| t.file_path.as_ref() == Some(&path))
+        {
+            self.reveal_section(WorkspaceSection::QueryEditor, window, cx);
+            self.activate_console_tab(existing_ix, false, window, cx);
+            self.status_notice = format!("Switched to {}", path.display());
+            cx.notify();
+            return;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             self.status_notice = format!("Could not read {}", path.display());
             cx.notify();
@@ -2199,7 +2286,7 @@ impl DBSutraWorkspace {
         } else {
             EngineKind::Sqlite
         };
-        let tab = Self::build_tab(
+        let mut tab = Self::build_tab(
             name,
             self.active_connection_id,
             engine,
@@ -2210,6 +2297,7 @@ impl DBSutraWorkspace {
             window,
             cx,
         );
+        tab.file_path = Some(path.clone());
         if ext != "sql" && ext != "json" {
             tab.editor.update(cx, |ed, cx| {
                 let mut next = InputState::new(window, cx)
@@ -2370,12 +2458,20 @@ impl DBSutraWorkspace {
             for prof in &self.profiles {
                 if let Some(cat) = self.catalogs.get(&prof.id) {
                     for (schema, t) in cat.all_tables() {
+                        let cat_label = match t.kind {
+                            TableKind::Collection => "Collection",
+                            TableKind::MaterializedView => "MatView",
+                            TableKind::View => "View",
+                            TableKind::ExternalTable => "Foreign",
+                            TableKind::Table => "Table",
+                        };
+                        let item_noun = if t.kind == TableKind::Collection { "fields" } else { "cols" };
                         all.push(SearchCandidate {
                             entry: PaletteEntry::new(
                                 format!("tbl-{}-{}", prof.id, t.name),
-                                "Table",
+                                cat_label,
                                 t.name.clone(),
-                                format!("{} · {schema} · {} cols", prof.name, t.columns.len()),
+                                format!("{} · {schema} · {} {item_noun}", prof.name, t.columns.len()),
                             ),
                             action: SearchAction::OpenTable(prof.id, t.clone()),
                         });
@@ -2494,12 +2590,17 @@ impl DBSutraWorkspace {
             }
 
             for t in self.extensions.themes() {
+                let desc = format!(
+                    "{} · {}",
+                    t.situation_hint(),
+                    if t.is_dark { "Dark" } else { "Light" }
+                );
                 all.push(SearchCandidate {
                     entry: PaletteEntry::new(
                         format!("thm-{}", t.id),
                         "Theme",
                         format!("Theme: {}", t.name),
-                        format!("Author: {}", t.author),
+                        desc,
                     ),
                     action: SearchAction::SwitchTheme(t.id),
                 });
@@ -2616,45 +2717,86 @@ impl DBSutraWorkspace {
             || self.commit_diff_modal.is_some()
     }
 
+    fn save_connection_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = self.connection_modal.take() {
+            let profile = m.build_profile(cx);
+            let id = profile.id;
+            self.profiles.push(profile);
+            save_profiles(self.extensions.config_dir(), &self.profiles);
+            self.connect_profile(id, false, window, cx);
+        }
+    }
+
     fn cycle_modal_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let inputs: Vec<Entity<InputState>> = if self.show_search_everywhere {
-            vec![self.search_input.clone()]
+        enum Target {
+            Input(Entity<InputState>),
+            Handle(FocusHandle),
+        }
+        impl Target {
+            fn is_focused(&self, window: &Window, cx: &App) -> bool {
+                match self {
+                    Target::Input(inp) => inp.read(cx).focus_handle(cx).is_focused(window),
+                    Target::Handle(h) => h.is_focused(window),
+                }
+            }
+            fn focus(&self, window: &mut Window, cx: &mut App) {
+                match self {
+                    Target::Input(inp) => inp.update(cx, |s, cx| s.focus(window, cx)),
+                    Target::Handle(h) => h.focus(window),
+                }
+            }
+        }
+
+        let targets: Vec<Target> = if self.show_search_everywhere {
+            vec![Target::Input(self.search_input.clone())]
         } else if let Some(m) = &self.connection_modal {
-            vec![
-                m.uri_input.clone(),
-                m.name_input.clone(),
-                m.host_input.clone(),
-                m.port_input.clone(),
-                m.db_input.clone(),
-                m.user_input.clone(),
-                m.pass_input.clone(),
-                m.file_input.clone(),
-            ]
+            let input_handles: Vec<(FocusHandle, Entity<InputState>)> = vec![
+                (m.uri_input.read(cx).focus_handle(cx), m.uri_input.clone()),
+                (m.name_input.read(cx).focus_handle(cx), m.name_input.clone()),
+                (m.db_input.read(cx).focus_handle(cx), m.db_input.clone()),
+                (m.host_input.read(cx).focus_handle(cx), m.host_input.clone()),
+                (m.port_input.read(cx).focus_handle(cx), m.port_input.clone()),
+                (m.user_input.read(cx).focus_handle(cx), m.user_input.clone()),
+                (m.pass_input.read(cx).focus_handle(cx), m.pass_input.clone()),
+                (m.file_input.read(cx).focus_handle(cx), m.file_input.clone()),
+            ];
+            m.visible_focus_handles(cx)
+                .into_iter()
+                .map(|h| {
+                    if let Some((_, inp)) = input_handles.iter().find(|(ih, _)| *ih == h) {
+                        Target::Input(inp.clone())
+                    } else {
+                        Target::Handle(h)
+                    }
+                })
+                .collect()
         } else if let Some(m) = &self.table_designer_modal {
             vec![
-                m.table_name_input.clone(),
-                m.new_col_name_input.clone(),
-                m.new_col_type_input.clone(),
+                Target::Input(m.table_name_input.clone()),
+                Target::Input(m.new_col_name_input.clone()),
+                Target::Input(m.new_col_type_input.clone()),
             ]
         } else {
             self.focus_handle.focus(window);
             return;
         };
 
-        let cur = inputs
-            .iter()
-            .position(|inp| inp.read(cx).focus_handle(cx).is_focused(window));
+        if targets.is_empty() {
+            return;
+        }
+        let cur = targets.iter().position(|t| t.is_focused(window, cx));
         let next = match cur {
             Some(i) => {
                 if reverse {
-                    if i == 0 { inputs.len() - 1 } else { i - 1 }
+                    if i == 0 { targets.len() - 1 } else { i - 1 }
                 } else {
-                    (i + 1) % inputs.len()
+                    (i + 1) % targets.len()
                 }
             }
             None => 0,
         };
-        inputs[next].update(cx, |s, cx| s.focus(window, cx));
+        targets[next].focus(window, cx);
+        cx.notify();
     }
 
     fn close_all_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2758,6 +2900,99 @@ impl DBSutraWorkspace {
             }
             if shortcut_matches(cx, "cancel_or_close", &ev.keystroke) || key == "escape" {
                 self.close_all_modals(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.connection_modal.is_some() {
+                let ext = self.manager.list_external_drivers();
+                let mut submit_conn = false;
+                let mut handled_conn = false;
+                if let Some(m) = &mut self.connection_modal {
+                    if cmd_or_ctrl && key == "enter" {
+                        submit_conn = true;
+                        handled_conn = true;
+                    } else if m.engine_focus.is_focused(window) {
+                        match key {
+                            "left" | "up" => {
+                                m.cycle_engine(-1, &ext, window, cx);
+                                handled_conn = true;
+                            }
+                            "right" | "down" => {
+                                m.cycle_engine(1, &ext, window, cx);
+                                handled_conn = true;
+                            }
+                            _ => {}
+                        }
+                    } else if m.env_focus.is_focused(window) {
+                        match key {
+                            "left" | "up" => {
+                                m.cycle_environment(-1);
+                                handled_conn = true;
+                            }
+                            "right" | "down" => {
+                                m.cycle_environment(1);
+                                handled_conn = true;
+                            }
+                            _ => {}
+                        }
+                    } else if m.tls_focus.is_focused(window) {
+                        match key {
+                            "left" | "up" => {
+                                m.cycle_tls(-1);
+                                handled_conn = true;
+                            }
+                            "right" | "down" => {
+                                m.cycle_tls(1);
+                                handled_conn = true;
+                            }
+                            _ => {}
+                        }
+                    } else if m.ro_focus.is_focused(window) && matches!(key, "space" | " " | "enter") {
+                        m.read_only = !m.read_only;
+                        handled_conn = true;
+                    } else if key == "enter" {
+                        if m.uri_input.read(cx).focus_handle(cx).is_focused(window) {
+                            m.apply_uri(window, cx);
+                            handled_conn = true;
+                        } else {
+                            submit_conn = true;
+                            handled_conn = true;
+                        }
+                    }
+                }
+                if submit_conn {
+                    self.save_connection_modal(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if handled_conn {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if let Some(m) = &mut self.table_designer_modal {
+                if cmd_or_ctrl && key == "enter" {
+                    let ddl = m.preview_ddl(cx);
+                    self.table_designer_modal = None;
+                    self.insert_snippet_into_active(&ddl, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "enter"
+                    && (m.new_col_name_input.read(cx).focus_handle(cx).is_focused(window)
+                        || m.new_col_type_input.read(cx).focus_handle(cx).is_focused(window))
+                {
+                    m.add_column(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if let Some(stmts) = self.commit_diff_modal.clone()
+                && ((cmd_or_ctrl && key == "enter") || key == "enter")
+            {
+                self.execute_commit_statements(stmts, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -2995,7 +3230,7 @@ impl DBSutraWorkspace {
             cx.stop_propagation();
             return;
         }
-        // Browser/Chrome-style Ctrl+Tab, Mod+Alt+Left/Right, & Option+Left/Right tab switching in focused panel
+        // Standard Ctrl+Tab, Mod+Alt+Left/Right, & Option+Left/Right tab switching in focused panel
         let ctrl_tab = mods.control && !mods.platform && !mods.alt && key == "tab";
         let opt_tab = !cmd_or_ctrl && !mods.shift && !mods.control && mods.alt && (key == "left" || key == "right");
         if ctrl_tab
@@ -3154,7 +3389,9 @@ impl DBSutraWorkspace {
                         v_flex()
                             .id("plan-scroll")
                             .flex_1()
+                            .min_h_0()
                             .py_1()
+                            .pb_4()
                             .overflow_y_scrollbar()
                             .children(lines.iter().enumerate().map(|(ix, line)| {
                                 render_fold_line_row(line, ix, &theme, mono.clone(), cx.theme().mono_font_size, r_b, |_, _, _| {})
@@ -3292,7 +3529,9 @@ impl DBSutraWorkspace {
                         v_flex()
                             .id("diff-scroll")
                             .flex_1()
+                            .min_h_0()
                             .py_1()
+                            .pb_4()
                             .overflow_y_scrollbar()
                             .children(lines.iter().enumerate().map(|(ix, line)| {
                                 render_fold_line_row(line, ix, &theme, mono.clone(), cx.theme().mono_font_size, r_b, |_, _, _| {})
@@ -3353,8 +3592,10 @@ impl DBSutraWorkspace {
                         v_flex()
                             .id("hist-scroll")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p_1p5()
+                            .pb_4()
                             .gap_1()
                             .when(self.history.is_empty(), |col| {
                                 col.child(
@@ -3454,8 +3695,18 @@ impl DBSutraWorkspace {
                 let ddl_val = self.ddl_editor.read(cx).value().to_string();
                 let mono = cx.theme().mono_font_family.clone();
                 let r_b = r_xs(cx);
+                let ddl_hint = {
+                    let trimmed = ddl_val.trim_start();
+                    if trimmed.starts_with("// MongoDB") || trimmed.starts_with('{') {
+                        Some("json")
+                    } else if trimmed.starts_with('#') {
+                        Some("yaml")
+                    } else {
+                        Some("sql")
+                    }
+                };
                 let (fold_lines, all_scopes) =
-                    build_syntax_folded_lines(&ddl_val, Some("sql"), &self.ddl_collapsed_scopes);
+                    build_syntax_folded_lines(&ddl_val, ddl_hint, &self.ddl_collapsed_scopes);
                 v_flex()
                     .size_full()
                     .rounded_bl(cx.theme().panel_radius)
@@ -3551,8 +3802,10 @@ impl DBSutraWorkspace {
                             v_flex()
                                 .id("ddl-fold-scroll")
                                 .flex_1()
+                                .min_h_0()
                                 .w_full()
                                 .py_1()
+                                .pb_4()
                                 .overflow_y_scrollbar()
                                 .children(fold_lines.iter().enumerate().map(|(ix, line)| {
                                     let we = ws_ent.clone();
@@ -3843,7 +4096,17 @@ impl Render for DBSutraWorkspace {
                 let (_, insp_scopes) = build_syntax_folded_lines(&insp_val, Some("json"), &HashSet::new());
                 this.inspector_collapsed_scopes = insp_scopes.into_iter().collect();
                 let ddl_val = this.ddl_editor.read(cx).value().to_string();
-                let (_, ddl_scopes) = build_syntax_folded_lines(&ddl_val, Some("sql"), &HashSet::new());
+                let ddl_hint = {
+                    let trimmed = ddl_val.trim_start();
+                    if trimmed.starts_with("// MongoDB") || trimmed.starts_with('{') {
+                        Some("json")
+                    } else if trimmed.starts_with('#') {
+                        Some("yaml")
+                    } else {
+                        Some("sql")
+                    }
+                };
+                let (_, ddl_scopes) = build_syntax_folded_lines(&ddl_val, ddl_hint, &HashSet::new());
                 this.ddl_collapsed_scopes = ddl_scopes.into_iter().collect();
                 cx.notify();
             }))
@@ -3961,18 +4224,20 @@ impl Render for DBSutraWorkspace {
                                 .items_center()
                                 .child(
                                     Button::new("tb-new-conn")
-                                        .ghost()
+                                        .outline()
                                         .with_size(Size::XSmall)
-                                        .label("+ DB")
+                                        .icon(IconName::Plus)
+                                        .label("DB")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_connection_modal_focused(window, cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("tb-new-console")
-                                        .ghost()
+                                        .outline()
                                         .with_size(Size::XSmall)
-                                        .label("+ Tab")
+                                        .icon(IconName::Plus)
+                                        .label("Tab")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.new_console_tab(window, cx);
                                         })),
@@ -4094,7 +4359,7 @@ impl Render for DBSutraWorkspace {
                 root.child(self.render_shortcuts_modal(&theme, cx))
             })
             .when(self.connection_modal.is_some(), |root| {
-                root.child(self.render_connection_modal(&theme, cx))
+                root.child(self.render_connection_modal(&theme, window, cx))
             })
             .when(self.table_designer_modal.is_some(), |root| {
                 root.child(self.render_table_designer_modal(&theme, cx))
@@ -4201,8 +4466,8 @@ impl DBSutraWorkspace {
                             )
                             .child(
                                 div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
+                                    .w(px(6.5))
+                                    .h(px(6.5))
                                     .flex_shrink_0()
                                     .rounded(r_pill(cx))
                                     .bg(if is_connected {
@@ -4216,12 +4481,24 @@ impl DBSutraWorkspace {
                             .child(
                                 div()
                                     .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(engine_color(&prof.engine))
+                                    .child(Icon::new(engine_icon(&prof.engine)).size(px(14.5))),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
                                     .px_1()
                                     .rounded(r_xs(cx))
-                                    .bg(env_col)
-                                    .text_color(hex_hsla("#FFFFFF"))
-                                    .text_size(rems(0.72))
-                                    .line_height(rems(1.05))
+                                    .bg(env_col.opacity(0.18))
+                                    .border_1()
+                                    .border_color(env_col.opacity(0.45))
+                                    .text_color(env_col)
+                                    .text_size(rems(0.68))
+                                    .line_height(rems(1.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(badge_label),
                             )
                             .child(
@@ -4273,24 +4550,51 @@ impl DBSutraWorkspace {
                         &mut flat_items,
                         &mut row_pos,
                     );
+                } else if matches!(prof.engine, EngineKind::Redis | EngineKind::Valkey) {
+                    self.push_redis_keyspaces(
+                        cid,
+                        &prof.engine,
+                        &cat,
+                        &filter_text,
+                        theme,
+                        cx,
+                        &mut flat_items,
+                        false,
+                    );
                 } else {
+                    let eng_col = engine_color(&prof.engine);
+                    let eng_ico = engine_icon(&prof.engine);
+                    let multi_schema = prof.engine.explorer_uses_schemas();
                     for db in cat.databases {
                         for sc in db.schemas {
+                            let heading = if prof.engine == EngineKind::MongoDb {
+                                db.name.clone()
+                            } else if multi_schema || sc.name != db.name {
+                                format!("{} / {}", db.name, sc.name)
+                            } else {
+                                db.name.clone()
+                            };
                             flat_items.push(
                                 h_flex()
                                     .w_full()
-                                    .h(px(20.0))
+                                    .h(px(22.0))
                                     .px_1()
+                                    .gap_1()
                                     .items_center()
                                     .child(Self::explorer_depth_guides(1, theme))
                                     .child(
                                         div()
-                                            .pl_1()
+                                            .flex_shrink_0()
+                                            .text_color(eng_col)
+                                            .child(Icon::new(eng_ico.clone()).size(px(13.0))),
+                                    )
+                                    .child(
+                                        div()
                                             .text_size(rems(0.76))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text_muted)
                                             .truncate()
-                                            .child(format!("{} / {}", db.name, sc.name)),
+                                            .child(heading),
                                     )
                                     .into_any_element(),
                             );
@@ -4377,8 +4681,13 @@ impl DBSutraWorkspace {
                     .child(div().flex_1().child(Input::new(&self.explorer_filter).with_size(Size::XSmall).bordered(false)))
                     .child(
                         Button::new("exp-mode-toggle")
-                            .ghost()
+                            .outline()
                             .with_size(Size::XSmall)
+                            .icon(if self.prefs.explorer_detailed {
+                                IconName::Layers
+                            } else {
+                                IconName::Columns3
+                            })
                             .label(if self.prefs.explorer_detailed { "Full" } else { "Simple" })
                             .tooltip("Toggle Explorer tree between Simple and Complete Details")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4396,9 +4705,10 @@ impl DBSutraWorkspace {
                     )
                     .child(
                         Button::new("exp-add")
-                            .ghost()
+                            .outline()
                             .with_size(Size::XSmall)
-                            .label("+")
+                            .icon(IconName::Plus)
+                            .tooltip("New Database Connection")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_connection_modal_focused(window, cx);
                             })),
@@ -4408,6 +4718,7 @@ impl DBSutraWorkspace {
                 div()
                     .relative()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .child(
@@ -4417,6 +4728,7 @@ impl DBSutraWorkspace {
                             .overflow_y_scroll()
                             .track_scroll(&self.explorer_scroll)
                             .py_1()
+                            .pb_4()
                             .px_0()
                             .gap_0()
                             .children(flat_items),
@@ -4447,10 +4759,7 @@ impl DBSutraWorkspace {
             .find(|p| p.id == cid)
             .map(|p| p.engine.clone())
             .unwrap_or(EngineKind::PostgreSql);
-        let uses_schemas = matches!(
-            engine,
-            EngineKind::PostgreSql | EngineKind::DuckDb | EngineKind::SqlServer | EngineKind::Sqlite | EngineKind::LibSql
-        );
+        let uses_schemas = engine.explorer_uses_schemas();
         if let Some(db) = cat.databases.first() {
             self.expanded_nodes.insert(format!("det:{cid}:db:{}", db.name));
             if uses_schemas {
@@ -4699,9 +5008,15 @@ impl DBSutraWorkspace {
         let tbl_clone = tbl.clone();
         let tbl_rclick = tbl.clone();
         let fk_count = tbl.foreign_keys.len();
-        let row_label = match tbl.row_count_estimate {
-            Some(n) => format!("{} ({n})", tbl.name),
-            None => tbl.name.clone(),
+        let row_label = match (tbl.kind, tbl.row_count_estimate) {
+            (TableKind::Collection, Some(n)) => format!("{} ({n} docs)", tbl.name),
+            (_, Some(n)) => format!("{} ({n})", tbl.name),
+            (_, None) => tbl.name.clone(),
+        };
+        let (obj_icon, obj_color) = match tbl.kind {
+            TableKind::Collection => (IconName::DbCollection, hex_hsla("#10B981")),
+            TableKind::ExternalTable => (IconName::Link2, hex_hsla("#14B8A6")),
+            _ => (IconName::Table2, theme.accent),
         };
         let is_open = det_tbl_key
             .as_ref()
@@ -4794,8 +5109,8 @@ impl DBSutraWorkspace {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(theme.accent)
-                            .child(Icon::new(IconName::Table2).size(px(14.5))),
+                            .text_color(obj_color)
+                            .child(Icon::new(obj_icon).size(px(14.5))),
                     )
                     .child(
                         div()
@@ -5011,6 +5326,201 @@ impl DBSutraWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn push_redis_keyspaces(
+        &self,
+        cid: Uuid,
+        engine: &EngineKind,
+        cat: &CatalogSnapshot,
+        filter_text: &str,
+        theme: &ResolvedDBSutraTheme,
+        cx: &mut Context<Self>,
+        flat_items: &mut Vec<gpui::AnyElement>,
+        detailed: bool,
+    ) {
+        let eng_col = engine_color(engine);
+        let root_depth = if detailed {
+            let ks_root_key = format!("det:{cid}:dbs");
+            flat_items.push(self.explorer_folder_row(
+                theme,
+                cx,
+                ks_root_key.clone(),
+                format!("det-ks-{cid}"),
+                1,
+                IconName::DbKeyspace,
+                eng_col,
+                "Keyspaces".to_string(),
+                Some(cat.databases.len()),
+            ));
+            if !self.expanded_nodes.contains(&ks_root_key) {
+                return;
+            }
+            2
+        } else {
+            1
+        };
+
+        for db in &cat.databases {
+            let db_key = format!("det:{cid}:db:{}", db.name);
+            let total_keys: usize = db
+                .schemas
+                .iter()
+                .flat_map(|s| s.key_namespaces.iter())
+                .map(|ns| ns.estimated_count)
+                .sum();
+            let show_db = if detailed {
+                flat_items.push(self.explorer_folder_row(
+                    theme,
+                    cx,
+                    db_key.clone(),
+                    format!("det-rdb-{cid}-{}", db.name),
+                    root_depth,
+                    IconName::DbKeyspace,
+                    eng_col,
+                    db.name.clone(),
+                    Some(total_keys),
+                ));
+                self.expanded_nodes.contains(&db_key)
+            } else {
+                flat_items.push(
+                    h_flex()
+                        .w_full()
+                        .h(px(22.0))
+                        .px_1()
+                        .gap_1()
+                        .items_center()
+                        .child(Self::explorer_depth_guides(root_depth, theme))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(eng_col)
+                                .child(Icon::new(IconName::DbKeyspace).size(px(13.0))),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.76))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(format!("{} · {total_keys} keys", db.name)),
+                        )
+                        .into_any_element(),
+                );
+                true
+            };
+            if !show_db {
+                continue;
+            }
+
+            let prefix_depth = root_depth + 1;
+            for sc in &db.schemas {
+                for (ns_ix, ns) in sc.key_namespaces.iter().enumerate() {
+                    let matching: Vec<(usize, &String, &str)> = ns
+                        .sample_keys
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k_ix, key)| {
+                            if !filter_text.is_empty() && !fuzzy_matches(filter_text, key) {
+                                return None;
+                            }
+                            let ktype = ns
+                                .key_types
+                                .get(k_ix)
+                                .map(|s| s.as_str())
+                                .unwrap_or("KEY");
+                            Some((k_ix, key, ktype))
+                        })
+                        .collect();
+
+                    if !filter_text.is_empty() && matching.is_empty() {
+                        continue;
+                    }
+
+                    let ns_key = format!("det:{cid}:db:{}:ns:{}", db.name, ns.prefix);
+                    let ns_open = if filter_text.is_empty() {
+                        flat_items.push(self.explorer_folder_row(
+                            theme,
+                            cx,
+                            ns_key.clone(),
+                            format!("det-rns-{cid}-{}-{ns_ix}", db.name),
+                            prefix_depth,
+                            IconName::DbKeyspace,
+                            hex_hsla("#F59E0B"),
+                            ns.prefix.clone(),
+                            Some(ns.estimated_count),
+                        ));
+                        self.expanded_nodes.contains(&ns_key)
+                    } else {
+                        true
+                    };
+
+                    if ns_open {
+                        let key_depth = if filter_text.is_empty() {
+                            prefix_depth + 1
+                        } else {
+                            prefix_depth
+                        };
+                        for (k_ix, key_name, ktype) in matching {
+                            let col = redis_key_type_color(ktype, theme);
+                            let q = redis_inspect_query(key_name, ktype);
+                            flat_items.push(self.explorer_action_leaf(
+                                theme,
+                                cx,
+                                format!("det-rkey-{cid}-{}-{ns_ix}-{k_ix}", db.name),
+                                key_depth,
+                                IconName::KeyRound,
+                                col,
+                                key_name.clone(),
+                                Some(ktype.to_string()),
+                                cid,
+                                format!("Key: {key_name}"),
+                                Some(q),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if detailed {
+                let diag_key = format!("det:{cid}:db:{}:tools", db.name);
+                flat_items.push(self.explorer_folder_row(
+                    theme,
+                    cx,
+                    diag_key.clone(),
+                    format!("det-rdiag-{cid}-{}", db.name),
+                    prefix_depth,
+                    IconName::Play,
+                    hex_hsla("#06B6D4"),
+                    "Keyspace Diagnostics".to_string(),
+                    None,
+                ));
+                if self.expanded_nodes.contains(&diag_key) {
+                    for (topic, label, col) in [
+                        ("keyspace_stats", "Keyspace Summary (INFO keyspace)", hex_hsla("#06B6D4")),
+                        ("memory_stats", "Memory Stats (MEMORY STATS)", hex_hsla("#8B5CF6")),
+                        ("slowlog", "Slowlog Entries (SLOWLOG GET)", hex_hsla("#F59E0B")),
+                    ] {
+                        if let Some(q) = diagnostic_sql_for(engine, topic, Some(&db.name), None) {
+                            flat_items.push(self.explorer_action_leaf(
+                                theme,
+                                cx,
+                                format!("det-rtool-{cid}-{}-{topic}", db.name),
+                                prefix_depth + 1,
+                                IconName::Play,
+                                col,
+                                label.to_string(),
+                                Some("CMD".to_string()),
+                                cid,
+                                label.to_string(),
+                                Some(q),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_detailed_explorer_for_profile(
         &self,
         prof: &ConnectionProfile,
@@ -5023,6 +5533,65 @@ impl DBSutraWorkspace {
     ) {
         let cid = prof.id;
         let engine = &prof.engine;
+        let eng_col = engine_color(engine);
+        let eng_ico = engine_icon(engine);
+
+        if matches!(engine, EngineKind::Redis | EngineKind::Valkey) {
+            self.push_redis_keyspaces(cid, engine, &cat, filter_text, theme, cx, flat_items, true);
+            if !filter_text.is_empty() {
+                return;
+            }
+            let admin_key = format!("det:{cid}:admin");
+            flat_items.push(self.explorer_folder_row(
+                theme,
+                cx,
+                admin_key.clone(),
+                format!("det-admin-{cid}"),
+                1,
+                IconName::Settings2,
+                hex_hsla("#EC4899"),
+                "Cluster & Server".to_string(),
+                None,
+            ));
+            if self.expanded_nodes.contains(&admin_key) {
+                for (topic, label) in [
+                    ("sessions", "Connected Clients (CLIENT LIST)"),
+                    ("variables", "Live Config (CONFIG GET *)"),
+                    ("memory_stats", "Memory Usage"),
+                    ("slowlog", "Slowlog History"),
+                ] {
+                    if let Some(sql) = diagnostic_sql_for(engine, topic, None, None) {
+                        flat_items.push(self.explorer_action_leaf(
+                            theme,
+                            cx,
+                            format!("det-adm-{cid}-{topic}"),
+                            2,
+                            IconName::Play,
+                            theme.accent,
+                            label.to_string(),
+                            Some("CMD".to_string()),
+                            cid,
+                            format!("{}: {label}", prof.name),
+                            Some(sql),
+                        ));
+                    }
+                }
+            }
+            flat_items.push(self.explorer_action_leaf(
+                theme,
+                cx,
+                format!("det-root-sysinfo-{cid}"),
+                1,
+                IconName::Info,
+                theme.selection_border,
+                "Server Info (INFO server)".to_string(),
+                None,
+                cid,
+                format!("{}: Server Info", prof.name),
+                diagnostic_sql_for(engine, "system_info", None, None),
+            ));
+            return;
+        }
 
         if !filter_text.is_empty() {
             for db in &cat.databases {
@@ -5059,6 +5628,11 @@ impl DBSutraWorkspace {
             return;
         }
 
+        let dbs_label = if matches!(engine, EngineKind::Sqlite | EngineKind::LibSql) {
+            "Catalogs"
+        } else {
+            "Databases"
+        };
         let dbs_key = format!("det:{cid}:dbs");
         flat_items.push(self.explorer_folder_row(
             theme,
@@ -5067,20 +5641,13 @@ impl DBSutraWorkspace {
             format!("det-dbs-{cid}"),
             1,
             IconName::Database,
-            hex_hsla("#06B6D4"),
-            "Databases".to_string(),
+            eng_col,
+            dbs_label.to_string(),
             Some(cat.databases.len()),
         ));
 
         if self.expanded_nodes.contains(&dbs_key) {
-            let uses_schemas = matches!(
-                engine,
-                EngineKind::PostgreSql
-                    | EngineKind::DuckDb
-                    | EngineKind::SqlServer
-                    | EngineKind::Sqlite
-                    | EngineKind::LibSql
-            );
+            let uses_schemas = engine.explorer_uses_schemas();
             for db in &cat.databases {
                 let db_key = format!("det:{cid}:db:{}", db.name);
                 flat_items.push(self.explorer_folder_row(
@@ -5089,8 +5656,8 @@ impl DBSutraWorkspace {
                     db_key.clone(),
                     format!("det-db-{cid}-{}", db.name),
                     2,
-                    IconName::Database,
-                    theme.accent,
+                    eng_ico.clone(),
+                    eng_col,
                     db.name.clone(),
                     None,
                 ));
@@ -5133,7 +5700,7 @@ impl DBSutraWorkspace {
                                     sc,
                                     &sc_key,
                                     5,
-                                    true,
+                                    matches!(engine, EngineKind::PostgreSql),
                                     theme,
                                     cx,
                                     flat_items,
@@ -5159,6 +5726,21 @@ impl DBSutraWorkspace {
                             row_pos,
                         );
                     }
+                    if *engine == EngineKind::MongoDb {
+                        flat_items.push(self.explorer_action_leaf(
+                            theme,
+                            cx,
+                            format!("det-mongo-dbstats-{cid}-{}", db.name),
+                            3,
+                            IconName::ChartPie,
+                            hex_hsla("#0EA5E9"),
+                            "Database Stats (dbStats)".to_string(),
+                            Some("JSON".to_string()),
+                            cid,
+                            format!("dbStats ({})", db.name),
+                            diagnostic_sql_for(engine, "db_stats", Some(&db.name), None),
+                        ));
+                    }
                     if matches!(engine, EngineKind::MySql | EngineKind::MariaDb) || !db.events.is_empty() {
                         let ev_key = format!("det:{cid}:db:{}:events", db.name);
                         flat_items.push(self.explorer_folder_row(
@@ -5167,9 +5749,9 @@ impl DBSutraWorkspace {
                             ev_key.clone(),
                             format!("det-evts-{cid}-{}", db.name),
                             3,
-                            IconName::Clock,
+                            IconName::DbEvent,
                             theme.warning,
-                            "Events".to_string(),
+                            "Scheduled Events".to_string(),
                             Some(db.events.len()),
                         ));
                         if self.expanded_nodes.contains(&ev_key) {
@@ -5179,8 +5761,8 @@ impl DBSutraWorkspace {
                                     theme,
                                     cx,
                                     format!("det-evt-{cid}-{}-{}", db.name, ev.name),
-                                    3,
-                                    IconName::Clock,
+                                    4,
+                                    IconName::DbEvent,
                                     theme.warning,
                                     ev.name.clone(),
                                     ev.status.clone(),
@@ -5194,7 +5776,7 @@ impl DBSutraWorkspace {
                                     theme,
                                     cx,
                                     format!("det-evt-all-{cid}-{}", db.name),
-                                    3,
+                                    4,
                                     IconName::Play,
                                     theme.accent,
                                     "Query Scheduled Events".to_string(),
@@ -5216,7 +5798,7 @@ impl DBSutraWorkspace {
                         evtrg_key.clone(),
                         format!("det-evtrg-{cid}-{}", db.name),
                         3,
-                        IconName::Zap,
+                        IconName::DbEvent,
                         hex_hsla("#F97316"),
                         "Event Triggers".to_string(),
                         Some(db.event_triggers.len()),
@@ -5228,8 +5810,8 @@ impl DBSutraWorkspace {
                                 theme,
                                 cx,
                                 format!("det-evtrg-item-{cid}-{}", et.name),
-                                3,
-                                IconName::Zap,
+                                4,
+                                IconName::DbEvent,
                                 theme.warning,
                                 et.name.clone(),
                                 Some(et.event.clone()),
@@ -5243,7 +5825,7 @@ impl DBSutraWorkspace {
                                 theme,
                                 cx,
                                 format!("det-evtrg-q-{cid}"),
-                                3,
+                                4,
                                 IconName::Play,
                                 theme.accent,
                                 "Inspect Event Triggers".to_string(),
@@ -5274,7 +5856,7 @@ impl DBSutraWorkspace {
                                 theme,
                                 cx,
                                 format!("det-ext-item-{cid}-{}", ext.name),
-                                3,
+                                4,
                                 IconName::Puzzle,
                                 theme.success,
                                 ext.name.clone(),
@@ -5289,7 +5871,7 @@ impl DBSutraWorkspace {
                                 theme,
                                 cx,
                                 format!("det-ext-q-{cid}"),
-                                3,
+                                4,
                                 IconName::Play,
                                 theme.accent,
                                 "Inspect Available Extensions".to_string(),
@@ -5308,7 +5890,7 @@ impl DBSutraWorkspace {
                         3,
                         IconName::HardDrive,
                         hex_hsla("#0EA5E9"),
-                        "Storage".to_string(),
+                        "Storage & Tablespaces".to_string(),
                         None,
                         cid,
                         "Storage & Sizes".to_string(),
@@ -5335,7 +5917,7 @@ impl DBSutraWorkspace {
                         roles_key.clone(),
                         format!("det-roles-{cid}-{}", db.name),
                         3,
-                        IconName::User,
+                        IconName::DbShield,
                         theme.success,
                         "Roles".to_string(),
                         Some(cat.roles.len()),
@@ -5354,8 +5936,8 @@ impl DBSutraWorkspace {
                                 theme,
                                 cx,
                                 format!("det-role-item-{cid}-{}", r.name),
-                                3,
-                                IconName::User,
+                                4,
+                                IconName::DbShield,
                                 theme.success,
                                 r.name.clone(),
                                 Some(badge.to_string()),
@@ -5369,7 +5951,7 @@ impl DBSutraWorkspace {
                                 theme,
                                 cx,
                                 format!("det-roles-q-{cid}"),
-                                3,
+                                4,
                                 IconName::Play,
                                 theme.accent,
                                 "Inspect All Roles".to_string(),
@@ -5385,8 +5967,14 @@ impl DBSutraWorkspace {
         }
 
         if !matches!(engine, EngineKind::PostgreSql)
-            && (matches!(engine, EngineKind::MySql | EngineKind::MariaDb) || !cat.roles.is_empty())
+            && (matches!(engine, EngineKind::MySql | EngineKind::MariaDb | EngineKind::MongoDb | EngineKind::SqlServer)
+                || !cat.roles.is_empty())
         {
+            let users_label = match engine {
+                EngineKind::MySql | EngineKind::MariaDb => "Users & Grants",
+                EngineKind::SqlServer => "Logins & Users",
+                _ => "Users",
+            };
             let users_key = format!("det:{cid}:users");
             flat_items.push(self.explorer_folder_row(
                 theme,
@@ -5394,10 +5982,10 @@ impl DBSutraWorkspace {
                 users_key.clone(),
                 format!("det-users-{cid}"),
                 1,
-                IconName::User,
+                IconName::DbShield,
                 theme.success,
-                "Users".to_string(),
-                Some(cat.roles.len()),
+                users_label.to_string(),
+                if cat.roles.is_empty() { None } else { Some(cat.roles.len()) },
             ));
             if self.expanded_nodes.contains(&users_key) {
                 let sql = diagnostic_sql_for(engine, "roles", None, None);
@@ -5407,12 +5995,12 @@ impl DBSutraWorkspace {
                         cx,
                         format!("det-user-item-{cid}-{}", u.name),
                         2,
-                        IconName::User,
+                        IconName::DbShield,
                         theme.text_secondary,
                         u.name.clone(),
                         if u.is_superuser { Some("admin".to_string()) } else { None },
                         cid,
-                        "Users".to_string(),
+                        users_label.to_string(),
                         sql.clone(),
                     ));
                 }
@@ -5424,16 +6012,35 @@ impl DBSutraWorkspace {
                         2,
                         IconName::Play,
                         theme.accent,
-                        "Inspect Server Users".to_string(),
-                        Some("SQL".to_string()),
+                        format!("Inspect {users_label}"),
+                        Some(if *engine == EngineKind::MongoDb { "JSON" } else { "SQL" }.to_string()),
                         cid,
-                        "Users".to_string(),
+                        users_label.to_string(),
                         Some(q),
                     ));
                 }
             }
         }
 
+        let admin_label = match engine {
+            EngineKind::MongoDb => "Operations & Status",
+            EngineKind::Sqlite | EngineKind::LibSql => "Pragmas & Storage",
+            _ => "Administer",
+        };
+        let admin_topics: &[(&str, &str)] = if *engine == EngineKind::MongoDb {
+            &[
+                ("sessions", "Active Operations (currentOp)"),
+                ("server_status", "Server Status (serverStatus)"),
+                ("host_info", "Host Info (hostInfo)"),
+            ]
+        } else {
+            &[
+                ("sessions", "Session Manager"),
+                ("locks", "Locks"),
+                ("variables", "Server Variables"),
+                ("storage", "Storage & Sizes"),
+            ]
+        };
         let admin_key = format!("det:{cid}:admin");
         flat_items.push(self.explorer_folder_row(
             theme,
@@ -5443,16 +6050,11 @@ impl DBSutraWorkspace {
             1,
             IconName::Settings2,
             hex_hsla("#EC4899"),
-            "Administer".to_string(),
+            admin_label.to_string(),
             None,
         ));
         if self.expanded_nodes.contains(&admin_key) {
-            for (topic, label) in [
-                ("sessions", "Session Manager"),
-                ("locks", "Locks"),
-                ("variables", "Server Variables"),
-                ("storage", "Storage & Sizes"),
-            ] {
+            for (topic, label) in admin_topics {
                 if let Some(sql) = diagnostic_sql_for(engine, topic, None, None) {
                     flat_items.push(self.explorer_action_leaf(
                         theme,
@@ -5461,7 +6063,7 @@ impl DBSutraWorkspace {
                         2,
                         IconName::Play,
                         theme.accent,
-                        label.to_string(),
+                        (*label).to_string(),
                         None,
                         cid,
                         format!("{}: {label}", prof.name),
@@ -5478,7 +6080,11 @@ impl DBSutraWorkspace {
             1,
             IconName::Info,
             theme.selection_border,
-            "System Info".to_string(),
+            if *engine == EngineKind::MongoDb {
+                "Build Info".to_string()
+            } else {
+                "System Info".to_string()
+            },
             None,
             cid,
             format!("{}: System Info", prof.name),
@@ -5544,6 +6150,13 @@ impl DBSutraWorkspace {
             .filter(|r| r.kind == RoutineKind::Aggregate)
             .collect();
 
+        let is_mongo = *engine == EngineKind::MongoDb;
+        let is_clickhouse = *engine == EngineKind::ClickHouse;
+        let is_duckdb = *engine == EngineKind::DuckDb;
+        let container_label = if is_mongo { "Collections" } else { "Tables" };
+        let container_icon = if is_mongo { IconName::DbCollection } else { IconName::Table2 };
+        let container_color = if is_mongo { hex_hsla("#10B981") } else { theme.accent };
+
         let tbls_key = format!("{sc_key}:tables");
         flat_items.push(self.explorer_folder_row(
             theme,
@@ -5551,9 +6164,9 @@ impl DBSutraWorkspace {
             tbls_key.clone(),
             format!("det-f-tbls-{cid}-{db_name}-{}", sc.name),
             depth,
-            IconName::Table2,
-            theme.accent,
-            "Tables".to_string(),
+            container_icon,
+            container_color,
+            container_label.to_string(),
             Some(base_tables.len()),
         ));
         if self.expanded_nodes.contains(&tbls_key) {
@@ -5580,9 +6193,9 @@ impl DBSutraWorkspace {
                         cols_key.clone(),
                         format!("det-tcols-{cid}-{}-{}", sc.name, tbl.name),
                         depth + 2,
-                        IconName::Columns3,
-                        theme.accent,
-                        "Columns".to_string(),
+                        if is_mongo { IconName::Braces } else { IconName::Columns3 },
+                        if is_mongo { hex_hsla("#38BDF8") } else { theme.accent },
+                        if is_mongo { "Document Fields".to_string() } else { "Columns".to_string() },
                         Some(tbl.columns.len()),
                     ));
                     if self.expanded_nodes.contains(&cols_key) {
@@ -5594,13 +6207,19 @@ impl DBSutraWorkspace {
                             } else {
                                 col.data_type.clone()
                             };
+                            let (col_icon, col_color) = column_type_visual(
+                                &col.data_type,
+                                col.is_primary_key,
+                                theme,
+                                &self.prefs.grid_type_styles,
+                            );
                             flat_items.push(self.explorer_action_leaf(
                                 theme,
                                 cx,
                                 format!("det-col-{cid}-{}-{}-{}", sc.name, tbl.name, col.name),
                                 depth + 3,
-                                if col.is_primary_key { IconName::KeyRound } else { IconName::Columns3 },
-                                if col.is_primary_key { theme.warning } else { hex_hsla("#06B6D4") },
+                                col_icon,
+                                col_color,
                                 col.name.clone(),
                                 Some(badge),
                                 cid,
@@ -5645,63 +6264,67 @@ impl DBSutraWorkspace {
                         }
                     }
 
-                    let fk_key = format!("{det_tbl_key}:fk");
-                    flat_items.push(self.explorer_folder_row(
-                        theme,
-                        cx,
-                        fk_key.clone(),
-                        format!("det-tfk-{cid}-{}-{}", sc.name, tbl.name),
-                        depth + 2,
-                        IconName::Link2,
-                        theme.success,
-                        "Foreign Keys".to_string(),
-                        Some(tbl.foreign_keys.len()),
-                    ));
-                    if self.expanded_nodes.contains(&fk_key) {
-                        for fk in &tbl.foreign_keys {
-                            flat_items.push(self.explorer_action_leaf(
-                                theme,
-                                cx,
-                                format!("det-fk-{cid}-{}-{}-{}", sc.name, tbl.name, fk.name),
-                                depth + 3,
-                                IconName::Link2,
-                                theme.success,
-                                fk.name.clone(),
-                                Some(format!("{} -> {}.{}", fk.column, fk.ref_table, fk.ref_column)),
-                                cid,
-                                fk.name.clone(),
-                                None,
-                            ));
+                    if !is_mongo && !is_clickhouse {
+                        let fk_key = format!("{det_tbl_key}:fk");
+                        flat_items.push(self.explorer_folder_row(
+                            theme,
+                            cx,
+                            fk_key.clone(),
+                            format!("det-tfk-{cid}-{}-{}", sc.name, tbl.name),
+                            depth + 2,
+                            IconName::Link2,
+                            theme.success,
+                            "Foreign Keys".to_string(),
+                            Some(tbl.foreign_keys.len()),
+                        ));
+                        if self.expanded_nodes.contains(&fk_key) {
+                            for fk in &tbl.foreign_keys {
+                                flat_items.push(self.explorer_action_leaf(
+                                    theme,
+                                    cx,
+                                    format!("det-fk-{cid}-{}-{}-{}", sc.name, tbl.name, fk.name),
+                                    depth + 3,
+                                    IconName::Link2,
+                                    theme.success,
+                                    fk.name.clone(),
+                                    Some(format!("{} -> {}.{}", fk.column, fk.ref_table, fk.ref_column)),
+                                    cid,
+                                    fk.name.clone(),
+                                    None,
+                                ));
+                            }
                         }
-                    }
 
-                    let trg_key = format!("{det_tbl_key}:trg");
-                    flat_items.push(self.explorer_folder_row(
-                        theme,
-                        cx,
-                        trg_key.clone(),
-                        format!("det-ttrg-{cid}-{}-{}", sc.name, tbl.name),
-                        depth + 2,
-                        IconName::Zap,
-                        hex_hsla("#F97316"),
-                        "Triggers".to_string(),
-                        Some(tbl.triggers.len()),
-                    ));
-                    if self.expanded_nodes.contains(&trg_key) {
-                        for tr in &tbl.triggers {
-                            flat_items.push(self.explorer_action_leaf(
+                        if !is_duckdb {
+                            let trg_key = format!("{det_tbl_key}:trg");
+                            flat_items.push(self.explorer_folder_row(
                                 theme,
                                 cx,
-                                format!("det-tr-{cid}-{}-{}-{}", sc.name, tbl.name, tr.name),
-                                depth + 3,
+                                trg_key.clone(),
+                                format!("det-ttrg-{cid}-{}-{}", sc.name, tbl.name),
+                                depth + 2,
                                 IconName::Zap,
                                 hex_hsla("#F97316"),
-                                tr.name.clone(),
-                                Some(format!("{} {}", tr.timing, tr.event)),
-                                cid,
-                                tr.name.clone(),
-                                None,
+                                "Triggers".to_string(),
+                                Some(tbl.triggers.len()),
                             ));
+                            if self.expanded_nodes.contains(&trg_key) {
+                                for tr in &tbl.triggers {
+                                    flat_items.push(self.explorer_action_leaf(
+                                        theme,
+                                        cx,
+                                        format!("det-tr-{cid}-{}-{}-{}", sc.name, tbl.name, tr.name),
+                                        depth + 3,
+                                        IconName::Zap,
+                                        hex_hsla("#F97316"),
+                                        tr.name.clone(),
+                                        Some(format!("{} {}", tr.timing, tr.event)),
+                                        cid,
+                                        tr.name.clone(),
+                                        None,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -5752,7 +6375,7 @@ impl DBSutraWorkspace {
             }
         }
 
-        if schema_rich {
+        if schema_rich || is_clickhouse {
             let mviews_key = format!("{sc_key}:mviews");
             flat_items.push(self.explorer_folder_row(
                 theme,
@@ -5784,11 +6407,16 @@ impl DBSutraWorkspace {
             depth,
             IconName::Zap,
             theme.warning,
-            "Indexes".to_string(),
+            if is_mongo { "All Indexes".to_string() } else { "Indexes".to_string() },
             Some(all_indexes.len()),
         ));
         if self.expanded_nodes.contains(&idxs_key) {
             for (tbl, ix) in all_indexes {
+                let badge = if ix.columns.is_empty() {
+                    tbl.name.clone()
+                } else {
+                    format!("{} · {}", tbl.name, ix.columns.join(", "))
+                };
                 flat_items.push(self.explorer_action_leaf(
                     theme,
                     cx,
@@ -5797,7 +6425,7 @@ impl DBSutraWorkspace {
                     IconName::Zap,
                     theme.warning,
                     ix.name.clone(),
-                    Some(tbl.name.clone()),
+                    Some(badge),
                     cid,
                     ix.name.clone(),
                     None,
@@ -5805,92 +6433,96 @@ impl DBSutraWorkspace {
             }
         }
 
-        let funcs_label = if matches!(engine, EngineKind::MySql | EngineKind::MariaDb | EngineKind::SqlServer) {
-            "Procedures"
-        } else {
-            "Functions"
-        };
-        let funcs_key = format!("{sc_key}:funcs");
-        flat_items.push(self.explorer_folder_row(
-            theme,
-            cx,
-            funcs_key.clone(),
-            format!("det-f-funcs-{cid}-{db_name}-{}", sc.name),
-            depth,
-            IconName::Play,
-            hex_hsla("#8B5CF6"),
-            funcs_label.to_string(),
-            Some(funcs.len()),
-        ));
-        if self.expanded_nodes.contains(&funcs_key) {
-            for rtn in funcs {
-                flat_items.push(self.explorer_routine_row(
-                    theme, cx, cid, &sc.name, rtn, depth + 1,
-                ));
-            }
-        }
-
-        if !schema_rich {
-            let trgs_key = format!("{sc_key}:triggers");
+        if !is_mongo {
+            let funcs_label = if matches!(engine, EngineKind::MySql | EngineKind::MariaDb | EngineKind::SqlServer) {
+                "Procedures & Functions"
+            } else if is_duckdb {
+                "Macros & Functions"
+            } else {
+                "Functions"
+            };
+            let funcs_key = format!("{sc_key}:funcs");
             flat_items.push(self.explorer_folder_row(
                 theme,
                 cx,
-                trgs_key.clone(),
-                format!("det-f-trgs-{cid}-{db_name}-{}", sc.name),
+                funcs_key.clone(),
+                format!("det-f-funcs-{cid}-{db_name}-{}", sc.name),
                 depth,
-                IconName::Zap,
-                hex_hsla("#F97316"),
-                "Triggers".to_string(),
-                Some(all_triggers.len()),
+                IconName::Play,
+                hex_hsla("#8B5CF6"),
+                funcs_label.to_string(),
+                Some(funcs.len()),
             ));
-            if self.expanded_nodes.contains(&trgs_key) {
-                for (tbl, tr) in all_triggers {
-                    flat_items.push(self.explorer_action_leaf(
-                        theme,
-                        cx,
-                        format!("det-strg-{cid}-{}-{}-{}", sc.name, tbl.name, tr.name),
-                        depth + 1,
-                        IconName::Zap,
-                        hex_hsla("#F97316"),
-                        tr.name.clone(),
-                        Some(tbl.name.clone()),
-                        cid,
-                        tr.name.clone(),
-                        tr.definition.clone(),
+            if self.expanded_nodes.contains(&funcs_key) {
+                for rtn in funcs {
+                    flat_items.push(self.explorer_routine_row(
+                        theme, cx, cid, &sc.name, rtn, depth + 1,
                     ));
                 }
             }
-        }
 
-        if schema_rich || !sc.sequences.is_empty() {
-            let seqs_key = format!("{sc_key}:sequences");
-            flat_items.push(self.explorer_folder_row(
-                theme,
-                cx,
-                seqs_key.clone(),
-                format!("det-f-seqs-{cid}-{db_name}-{}", sc.name),
-                depth,
-                IconName::Hash,
-                hex_hsla("#EC4899"),
-                "Sequences".to_string(),
-                Some(sc.sequences.len()),
-            ));
-            if self.expanded_nodes.contains(&seqs_key) {
-                for seq in &sc.sequences {
-                    let sql = diagnostic_sql_for(engine, "sequence", Some(&sc.name), Some(&seq.name));
-                    flat_items.push(self.explorer_action_leaf(
-                        theme,
-                        cx,
-                        format!("det-seq-{cid}-{}-{}", sc.name, seq.name),
-                        depth + 1,
-                        IconName::Hash,
-                        hex_hsla("#EC4899"),
-                        seq.name.clone(),
-                        seq.data_type.clone(),
-                        cid,
-                        format!("Seq: {}", seq.name),
-                        sql,
-                    ));
+            if !schema_rich && !is_clickhouse && !is_duckdb {
+                let trgs_key = format!("{sc_key}:triggers");
+                flat_items.push(self.explorer_folder_row(
+                    theme,
+                    cx,
+                    trgs_key.clone(),
+                    format!("det-f-trgs-{cid}-{db_name}-{}", sc.name),
+                    depth,
+                    IconName::Zap,
+                    hex_hsla("#F97316"),
+                    "Triggers".to_string(),
+                    Some(all_triggers.len()),
+                ));
+                if self.expanded_nodes.contains(&trgs_key) {
+                    for (tbl, tr) in all_triggers {
+                        flat_items.push(self.explorer_action_leaf(
+                            theme,
+                            cx,
+                            format!("det-strg-{cid}-{}-{}-{}", sc.name, tbl.name, tr.name),
+                            depth + 1,
+                            IconName::Zap,
+                            hex_hsla("#F97316"),
+                            tr.name.clone(),
+                            Some(tbl.name.clone()),
+                            cid,
+                            tr.name.clone(),
+                            tr.definition.clone(),
+                        ));
+                    }
+                }
+            }
+
+            if !is_clickhouse && (schema_rich || is_duckdb || !sc.sequences.is_empty()) {
+                let seqs_key = format!("{sc_key}:sequences");
+                flat_items.push(self.explorer_folder_row(
+                    theme,
+                    cx,
+                    seqs_key.clone(),
+                    format!("det-f-seqs-{cid}-{db_name}-{}", sc.name),
+                    depth,
+                    IconName::DbSequence,
+                    hex_hsla("#EC4899"),
+                    "Sequences".to_string(),
+                    Some(sc.sequences.len()),
+                ));
+                if self.expanded_nodes.contains(&seqs_key) {
+                    for seq in &sc.sequences {
+                        let sql = diagnostic_sql_for(engine, "sequence", Some(&sc.name), Some(&seq.name));
+                        flat_items.push(self.explorer_action_leaf(
+                            theme,
+                            cx,
+                            format!("det-seq-{cid}-{}-{}", sc.name, seq.name),
+                            depth + 1,
+                            IconName::DbSequence,
+                            hex_hsla("#EC4899"),
+                            seq.name.clone(),
+                            seq.data_type.clone(),
+                            cid,
+                            format!("Seq: {}", seq.name),
+                            sql,
+                        ));
+                    }
                 }
             }
         }
@@ -5903,7 +6535,7 @@ impl DBSutraWorkspace {
                 types_key.clone(),
                 format!("det-f-types-{cid}-{db_name}-{}", sc.name),
                 depth,
-                IconName::Tag,
+                IconName::DbType,
                 hex_hsla("#A855F7"),
                 "Data types".to_string(),
                 Some(sc.data_types.len()),
@@ -5915,7 +6547,7 @@ impl DBSutraWorkspace {
                         cx,
                         format!("det-dt-{cid}-{}-{}", sc.name, dt.name),
                         depth + 1,
-                        IconName::Tag,
+                        IconName::DbType,
                         hex_hsla("#A855F7"),
                         dt.name.clone(),
                         Some(dt.kind.clone()),
@@ -6405,6 +7037,7 @@ impl DBSutraWorkspace {
                 col.child(
                     div()
                         .flex_1()
+                        .min_h_0()
                         .w_full()
                         .overflow_hidden()
                         .child(
@@ -6421,8 +7054,10 @@ impl DBSutraWorkspace {
                     v_flex()
                         .id("insp-scope-scroll")
                         .flex_1()
+                        .min_h_0()
                         .w_full()
                         .py_1()
+                        .pb_4()
                         .overflow_y_scrollbar()
                         .children(insp_lines.iter().enumerate().map(|(ix, line)| {
                             let we = ws_ent.clone();
@@ -6441,12 +7076,16 @@ impl DBSutraWorkspace {
                 col.when(!outbound.is_empty() || !inbound.is_empty(), |col| {
                     col.child(
                         v_flex()
+                            .id("insp-rel-scroll")
+                            .max_h(px(210.0))
                             .px_2()
                             .py_1p5()
+                            .pb_3()
                             .gap_1()
                             .bg(gpui::transparent_black())
                             .border_t_1()
                             .border_color(theme.border)
+                            .overflow_y_scrollbar()
                             .child(
                                 div()
                                     .text_size(rems(0.72))
@@ -6656,6 +7295,10 @@ impl DBSutraWorkspace {
                         this.customize_tab = CustomizeTab::Appearance;
                         cx.notify();
                     })))
+                    .child(self.subtab_button("ct-grid", "Grid & Types", self.customize_tab == CustomizeTab::DataGrid, cx.listener(|this, _, _, cx| {
+                        this.customize_tab = CustomizeTab::DataGrid;
+                        cx.notify();
+                    })))
                     .child(self.subtab_button("ct-font", "Fonts", self.customize_tab == CustomizeTab::Fonts, cx.listener(|this, _, _, cx| {
                         this.customize_tab = CustomizeTab::Fonts;
                         cx.notify();
@@ -6664,7 +7307,7 @@ impl DBSutraWorkspace {
                         this.customize_tab = CustomizeTab::Shortcuts;
                         cx.notify();
                     })))
-                    .child(self.subtab_button("ct-theme", "Theme Studio", self.customize_tab == CustomizeTab::ThemeStudio, cx.listener(|this, _, _, cx| {
+                    .child(self.subtab_button("ct-theme", "Themes", self.customize_tab == CustomizeTab::ThemeStudio, cx.listener(|this, _, _, cx| {
                         this.customize_tab = CustomizeTab::ThemeStudio;
                         cx.notify();
                     }))),
@@ -6673,8 +7316,10 @@ impl DBSutraWorkspace {
                 CustomizeTab::Appearance => v_flex()
                     .id("cust-app-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3()
+                    .pb_6()
                     .gap_2p5()
                     .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("WORKSPACE LAYOUT PRESETS"))
                     .child(
@@ -6701,7 +7346,6 @@ impl DBSutraWorkspace {
                     .child(div().pt_1().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("GEOMETRY, ROUNDING & PANEL GAPS"))
                     .child(self.slider_row("UI Font Size", format!("{:.1} px", self.prefs.ui_font_size), &self.ui_font_size_slider, theme))
                     .child(self.slider_row("Code & Grid Font", format!("{:.1} px", self.prefs.editor_font_size), &self.font_size_slider, theme))
-                    .child(self.slider_row("Grid Row Height", format!("{:.0} px", self.prefs.grid_row_height), &self.row_height_slider, theme))
                     .child(self.slider_row("Corner Rounding", format!("{:.0} px", self.prefs.border_radius), &self.radius_slider, theme))
                     .child(self.slider_row("Panel Gap", format!("{:.0} px", self.prefs.panel_gap), &self.panel_gap_slider, theme))
                     .child(self.slider_row(
@@ -6775,14 +7419,13 @@ impl DBSutraWorkspace {
                             .justify_between()
                             .items_center()
                             .child(div().text_xs().child("Active Panel & Tab Focus Indicator"))
-                            .child(Switch::new("sw-focus-ind").checked(self.prefs.show_focus_indicator).on_click(
+                            .child(Switch::new("sw-focus-ind").with_size(Size::Small).checked(self.prefs.show_focus_indicator).on_click(
                                 cx.listener(|this, checked, _, cx| {
                                     this.prefs.show_focus_indicator = *checked;
                                     this.apply_preferences(cx);
                                 }),
                             )),
                     )
-                    .child(self.slider_row("Page Limit", format!("{} rows", self.prefs.page_size), &self.page_size_slider, theme))
                     .child(self.slider_row("Query Timeout", format!("{} s", self.prefs.query_timeout_secs), &self.timeout_slider, theme))
                     .child(self.slider_row(
                         "History Retain Limit",
@@ -6794,34 +7437,8 @@ impl DBSutraWorkspace {
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(div().text_xs().child("Pin Sl. No. (#) Column"))
-                            .child(
-                                Switch::new("sw-pin-serial")
-                                    .checked(self.prefs.pin_serial_column)
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.prefs.pin_serial_column = *checked;
-                                        this.apply_preferences(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_xs().child("NULL Pill Badges"))
-                            .child(Switch::new("sw-null-badges").checked(self.prefs.show_null_badges).on_click(
-                                cx.listener(|this, checked, _, cx| {
-                                    this.prefs.show_null_badges = *checked;
-                                    this.apply_preferences(cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
                             .child(div().text_xs().child("Complete Details Explorer Tree"))
-                            .child(Switch::new("sw-explorer-detailed").checked(self.prefs.explorer_detailed).on_click(
+                            .child(Switch::new("sw-explorer-detailed").with_size(Size::Small).checked(self.prefs.explorer_detailed).on_click(
                                 cx.listener(|this, checked, _, cx| {
                                     this.prefs.explorer_detailed = *checked;
                                     if this.prefs.explorer_detailed {
@@ -6838,11 +7455,217 @@ impl DBSutraWorkspace {
                     )
                     .into_any_element(),
 
+                CustomizeTab::DataGrid => v_flex()
+                    .id("cust-grid-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .pb_6()
+                    .gap_2p5()
+                    .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("DATA GRID · LAYOUT & DISPLAY"))
+                    .child(self.slider_row("Grid Row Height", format!("{:.0} px", self.prefs.grid_row_height), &self.row_height_slider, theme))
+                    .child(self.slider_row("Page Limit", format!("{} rows", self.prefs.page_size), &self.page_size_slider, theme))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().child("Show Column Types in Header"))
+                            .child(
+                                Switch::new("sw-col-types")
+                                    .with_size(Size::Small)
+                                    .checked(self.prefs.show_column_types)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.prefs.show_column_types = *checked;
+                                        this.apply_preferences(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().child("Pin Sl. No. (#) Column"))
+                            .child(
+                                Switch::new("sw-pin-serial")
+                                    .with_size(Size::Small)
+                                    .checked(self.prefs.pin_serial_column)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.prefs.pin_serial_column = *checked;
+                                        this.apply_preferences(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().child("NULL Pill Badges"))
+                            .child(Switch::new("sw-null-badges").with_size(Size::Small).checked(self.prefs.show_null_badges).on_click(
+                                cx.listener(|this, checked, _, cx| {
+                                    this.prefs.show_null_badges = *checked;
+                                    this.apply_preferences(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_1p5()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child("DATA GRID · TYPE ALIGNMENT & COLORS"),
+                            )
+                            .child(
+                                Button::new("reset-grid-types")
+                                    .outline()
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::Undo2)
+                                    .label("Defaults")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prefs.grid_type_styles = GridTypeStyles::default();
+                                        this.apply_preferences(cx);
+                                    })),
+                            ),
+                    )
+                    .children(DataTypeCategory::all().iter().copied().map(|cat| {
+                        let st = style_for_category(&self.prefs.grid_type_styles, cat).clone();
+                        let (cat_icon, cat_col) = column_type_visual(
+                            cat.id(),
+                            false,
+                            theme,
+                            &self.prefs.grid_type_styles,
+                        );
+                        v_flex()
+                            .id(SharedString::from(format!("gtype-{}", cat.id())))
+                            .p_2()
+                            .gap_1p5()
+                            .rounded(r_sm(cx))
+                            .bg(theme.bg_surface)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_color(cat_col)
+                                                    .child(Icon::new(cat_icon).size(px(13.5))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(cat.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex().gap_0p5().children(
+                                            [
+                                                GridTextAlign::Left,
+                                                GridTextAlign::Center,
+                                                GridTextAlign::Right,
+                                            ]
+                                            .into_iter()
+                                            .map(|align| {
+                                                let active = st.align == align;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "ga-{}-{}",
+                                                    cat.id(),
+                                                    align.label()
+                                                )))
+                                                .with_size(Size::XSmall)
+                                                .label(align.label());
+                                                (if active { btn.primary() } else { btn.outline() })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        style_for_category_mut(
+                                                            &mut this.prefs.grid_type_styles,
+                                                            cat,
+                                                        )
+                                                        .align = align;
+                                                        this.apply_preferences(cx);
+                                                    }))
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                h_flex().flex_wrap().gap_1().items_center().children(
+                                    GRID_COLOR_PRESETS.iter().map(|&(tok, lbl, swatch_hex)| {
+                                        let active = st.color.eq_ignore_ascii_case(tok);
+                                        let dot = if tok == "auto" {
+                                            theme.text_primary
+                                        } else {
+                                            hex_hsla(swatch_hex)
+                                        };
+                                        let tok_s = tok.to_string();
+                                        h_flex()
+                                            .id(SharedString::from(format!(
+                                                "gc-{}-{tok}",
+                                                cat.id()
+                                            )))
+                                            .h(px(20.0))
+                                            .px_1p5()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded(r_xs(cx))
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                dot.opacity(0.18)
+                                            } else {
+                                                theme.bg_base.opacity(0.75)
+                                            })
+                                            .border_1()
+                                            .border_color(if active { dot } else { theme.border })
+                                            .hover(|s| s.border_color(dot.opacity(0.7)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                style_for_category_mut(
+                                                    &mut this.prefs.grid_type_styles,
+                                                    cat,
+                                                )
+                                                .color = tok_s.clone();
+                                                this.apply_preferences(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(8.0))
+                                                    .rounded(r_pill(cx))
+                                                    .bg(dot),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(rems(0.68))
+                                                    .text_color(if active {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(lbl),
+                                            )
+                                    }),
+                                ),
+                            )
+                    }))
+                    .into_any_element(),
+
                 CustomizeTab::Fonts => v_flex()
                     .id("cust-font-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3()
+                    .pb_6()
                     .gap_2p5()
                     .child(
                         v_flex()
@@ -7009,34 +7832,13 @@ impl DBSutraWorkspace {
                 CustomizeTab::ThemeStudio => v_flex()
                     .id("cust-theme-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3()
+                    .pb_6()
                     .gap_2()
-                    .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("THEME GALLERY"))
-                    .child(v_flex().gap_1().children(themes.into_iter().map(|t| {
-                        let active = t.id == self.prefs.active_theme_id;
-                        let tid = t.id.clone();
-                        h_flex()
-                            .id(SharedString::from(format!("theme-pick-{}", t.id)))
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .rounded(r_xs(cx))
-                            .bg(if active { theme.accent_muted } else { theme.bg_surface })
-                            .border_1()
-                            .border_color(if active { theme.accent } else { theme.border })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_theme(&tid, window, cx);
-                            }))
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(div().w(px(12.0)).h(px(12.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.bg_base)))
-                                    .child(div().w(px(12.0)).h(px(12.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.accent))),
-                            )
-                            .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(t.name))
-                    })))
+                    .child(self.render_theme_gallery_group("DARK & OLED DISPLAYS", &themes, true, theme, cx))
+                    .child(self.render_theme_gallery_group("LIGHT & DAYLIGHT DISPLAYS", &themes, false, theme, cx))
                     .child(div().pt_2().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_secondary).child("THEME CREATOR STUDIO (LIVE PREVIEW)"))
                     .child(
                         h_flex()
@@ -7044,6 +7846,7 @@ impl DBSutraWorkspace {
                             .child(div().flex_1().child(Input::new(&self.theme_creator.name_input).with_size(Size::XSmall)))
                             .child(
                                 Switch::new("tc-dark-sw")
+                                    .with_size(Size::Small)
                                     .checked(self.theme_creator.is_dark)
                                     .label("Dark")
                                     .on_click(cx.listener(|this, v, _, cx| {
@@ -7091,6 +7894,82 @@ impl DBSutraWorkspace {
             .child(div().flex_1().child(Input::new(input).with_size(Size::XSmall)))
     }
 
+    fn render_theme_gallery_group(
+        &self,
+        heading: &str,
+        themes: &[DBSutraThemeSpec],
+        want_dark: bool,
+        theme: &ResolvedDBSutraTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_canonical = DBSutraThemeSpec::canonical_id(&self.prefs.active_theme_id);
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme.text_secondary)
+                    .child(heading.to_string()),
+            )
+            .children(themes.iter().filter(|t| t.is_dark == want_dark).cloned().map(|t| {
+                let active = t.id == self.prefs.active_theme_id || t.id == active_canonical;
+                let hint = t.situation_hint();
+                let tid = t.id.clone();
+                h_flex()
+                    .id(SharedString::from(format!("theme-pick-{}", t.id)))
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(r_xs(cx))
+                    .bg(if active { theme.accent_muted } else { theme.bg_surface })
+                    .border_1()
+                    .border_color(if active { theme.accent } else { theme.border })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.accent.opacity(0.6)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_theme(&tid, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .flex_none()
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).border_1().border_color(theme.border).bg(hex_hsla(&t.bg_base)))
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).border_1().border_color(theme.border).bg(hex_hsla(&t.bg_surface)))
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.border)))
+                                    .child(div().w(px(11.0)).h(px(11.0)).rounded(r_xs(cx)).bg(hex_hsla(&t.accent))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(t.name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(r_xs(cx))
+                            .bg(theme.bg_base.opacity(0.65))
+                            .text_size(rems(0.66))
+                            .text_color(if active { theme.text_primary } else { theme.text_muted })
+                            .child(hint),
+                    )
+            }))
+    }
+
     fn render_tools_and_extensions_panel(
         &self,
         theme: &ResolvedDBSutraTheme,
@@ -7125,6 +8004,8 @@ impl DBSutraWorkspace {
                 ToolsSubTab::MicroTools => v_flex()
                     .id("micro-tools-scroll")
                     .flex_1()
+                    .min_h_0()
+                    .pb_6()
                     .overflow_y_scrollbar()
                     .child(
                         v_flex()
@@ -7235,6 +8116,8 @@ impl DBSutraWorkspace {
                 ToolsSubTab::RhaiExtensions => v_flex()
                     .id("ext-scroll")
                     .flex_1()
+                    .min_h_0()
+                    .pb_6()
                     .overflow_y_scrollbar()
                     .child(
                         h_flex()
@@ -7278,7 +8161,7 @@ impl DBSutraWorkspace {
                                     .justify_between()
                                     .items_center()
                                     .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} v{}", ext.manifest.name, ext.manifest.version)))
-                                    .child(Switch::new(SharedString::from(format!("ext-sw-{id}"))).checked(enabled).on_click(cx.listener(move |this, val, _, cx| {
+                                    .child(Switch::new(SharedString::from(format!("ext-sw-{id}"))).with_size(Size::Small).checked(enabled).on_click(cx.listener(move |this, val, _, cx| {
                                         let _ = this.extensions.set_extension_enabled(&id, *val);
                                         this.sync_completion_context();
                                         this.apply_preferences(cx);
@@ -7399,7 +8282,7 @@ impl DBSutraWorkspace {
                                         let b = Button::new(SharedString::from(format!("se-m-{lbl}")))
                                             .with_size(Size::XSmall)
                                             .label(lbl);
-                                        (if active { b.primary() } else { b.ghost() }).on_click(
+                                        (if active { b.primary() } else { b }).on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.open_search_with_mode(m, window, cx);
                                             }),
@@ -7409,8 +8292,9 @@ impl DBSutraWorkspace {
                         )
                         .child(
                             Button::new("close-se")
-                                .ghost()
+                                .outline()
                                 .with_size(Size::XSmall)
+                                .icon(IconName::Close)
                                 .label("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_all_modals(window, cx);
@@ -7431,6 +8315,7 @@ impl DBSutraWorkspace {
                                 .overflow_y_scroll()
                                 .track_scroll(&self.search_scroll)
                                 .pr(px(12.0))
+                                .pb_3()
                                 .gap_0p5()
                                 .children(items.into_iter().enumerate().map(|(ix, cand)| {
                                     let active = ix == self.search_selected_idx;
@@ -7527,8 +8412,10 @@ impl DBSutraWorkspace {
         v_flex()
             .id(SharedString::from(format!("{id_prefix}-scroll")))
             .flex_1()
+            .min_h_0()
             .overflow_y_scrollbar()
             .p_3()
+            .pb_6()
             .gap_2()
             .child(
                 h_flex()
@@ -8009,8 +8896,9 @@ impl DBSutraWorkspace {
                         )
                         .child(
                             Button::new("close-kb-modal")
-                                .ghost()
+                                .outline()
                                 .with_size(Size::XSmall)
+                                .icon(IconName::Close)
                                 .label("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_all_modals(window, cx);
@@ -8025,161 +8913,466 @@ impl DBSutraWorkspace {
     fn render_connection_modal(
         &self,
         theme: &ResolvedDBSutraTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(modal) = &self.connection_modal else {
             return div().into_any_element();
         };
         let ext_drivers = self.manager.list_external_drivers();
+        let brand = engine_color(&modal.engine);
+        let eng_icon = engine_icon(&modal.engine);
+        let eng_focused = modal.engine_focus.is_focused(window);
+        let env_focused = modal.env_focus.is_focused(window);
+        let tls_focused = modal.tls_focus.is_focused(window);
+        let ro_focused = modal.ro_focus.is_focused(window);
+        let save_focused = modal.save_focus.is_focused(window);
+
+        let field_label = |txt: &'static str| {
+            div()
+                .text_size(rems(0.75))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(txt)
+        };
+        let db_label = match modal.engine {
+            EngineKind::MongoDb => "Default Database",
+            EngineKind::Redis | EngineKind::Valkey => "Logical DB Index",
+            _ => "Database / Schema",
+        };
+        let seg_r = r_sm(cx);
 
         modal_backdrop(modal_card(
             theme.bg_elevated,
             theme.border,
-            660.0,
+            680.0,
             v_flex()
-                .gap_2p5()
+                .gap_3()
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
-                        .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("New Database Connection"))
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.65))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(28.0))
+                                        .rounded(r_md(cx))
+                                        .bg(brand.opacity(0.16))
+                                        .border_1()
+                                        .border_color(brand.opacity(0.45))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(brand)
+                                        .child(Icon::new(eng_icon).size(px(16.0))),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_size(rems(0.92))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(theme.text_primary)
+                                                .child("New Database Connection"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(rems(0.72))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "{} · Configure host credentials or parse a connection URI",
+                                                    modal.engine.display_name()
+                                                )),
+                                        ),
+                                ),
+                        )
                         .child(
                             Button::new("close-conn-modal")
-                                .ghost()
+                                .outline()
                                 .with_size(Size::XSmall)
-                                .label("Close")
+                                .icon(IconName::Close)
+                                .label("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_all_modals(window, cx);
                                 })),
                         ),
                 )
-                .child(render_engine_pills(
-                    &modal.engine,
-                    &ext_drivers,
-                    {
-                        let ws = cx.entity().clone();
-                        Rc::new(move |eng, window, cx| {
-                            ws.update(cx, |this, cx| {
-                                if let Some(m) = &mut this.connection_modal {
-                                    m.select_engine(eng, window, cx);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                    },
-                ))
                 .child(
-                    h_flex()
+                    v_flex()
+                        .id("conn-engine-group")
+                        .track_focus(&modal.engine_focus)
                         .gap_1p5()
-                        .child(div().flex_1().child(Input::new(&modal.uri_input).with_size(Size::Small)))
+                        .p_2()
+                        .rounded(r_md(cx))
+                        .bg(theme.bg_base.opacity(0.55))
+                        .border_1()
+                        .border_color(if eng_focused {
+                            theme.accent
+                        } else {
+                            theme.border.opacity(0.6)
+                        })
                         .child(
-                            Button::new("parse-uri-btn")
-                                .with_size(Size::Small)
-                                .label("Parse URI")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(m) = &mut this.connection_modal {
-                                        m.apply_uri(window, cx);
-                                        cx.notify();
-                                    }
-                                })),
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(field_label("Database Engine"))
+                                .child(
+                                    div()
+                                        .text_size(rems(0.68))
+                                        .text_color(if eng_focused {
+                                            theme.accent
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child("← / → arrows or click"),
+                                ),
+                        )
+                        .child(render_engine_pills(
+                            &modal.engine,
+                            &ext_drivers,
+                            theme,
+                            cx,
+                            {
+                                let ws = cx.entity().clone();
+                                Rc::new(move |eng, window, cx| {
+                                    ws.update(cx, |this, cx| {
+                                        if let Some(m) = &mut this.connection_modal {
+                                            m.select_engine(eng, window, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                            },
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(field_label("Quick Connection URI"))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&modal.uri_input).with_size(Size::Small)))
+                                .child(
+                                    Button::new("parse-uri-btn")
+                                        .outline()
+                                        .with_size(Size::Small)
+                                        .icon(IconName::Zap)
+                                        .label("Parse URI")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(m) = &mut this.connection_modal {
+                                                m.apply_uri(window, cx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
                         ),
                 )
                 .child(
                     h_flex()
-                        .gap_2()
-                        .child(v_flex().flex_1().gap_1().child(div().text_xs().child("Name")).child(Input::new(&modal.name_input).with_size(Size::Small)))
-                        .child(v_flex().w(px(180.0)).gap_1().child(div().text_xs().child("Database / Schema")).child(Input::new(&modal.db_input).with_size(Size::Small))),
+                        .gap_2p5()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(field_label("Connection Name"))
+                                .child(Input::new(&modal.name_input).with_size(Size::Small)),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(195.0))
+                                .gap_1()
+                                .child(field_label(db_label))
+                                .child(Input::new(&modal.db_input).with_size(Size::Small)),
+                        ),
                 )
                 .when(!modal.engine.is_embedded(), |col| {
                     col.child(
                         h_flex()
-                            .gap_2()
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().child("Host")).child(Input::new(&modal.host_input).with_size(Size::Small)))
-                            .child(v_flex().w(px(110.0)).gap_1().child(div().text_xs().child("Port")).child(Input::new(&modal.port_input).with_size(Size::Small))),
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(field_label("Host"))
+                                    .child(Input::new(&modal.host_input).with_size(Size::Small)),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(110.0))
+                                    .gap_1()
+                                    .child(field_label("Port"))
+                                    .child(Input::new(&modal.port_input).with_size(Size::Small)),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().child("Username")).child(Input::new(&modal.user_input).with_size(Size::Small)))
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().child("Password / Token")).child(Input::new(&modal.pass_input).with_size(Size::Small))),
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(field_label("Username"))
+                                    .child(Input::new(&modal.user_input).with_size(Size::Small)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(field_label("Password / Token"))
+                                    .child(Input::new(&modal.pass_input).with_size(Size::Small)),
+                            ),
                     )
                 })
                 .when(modal.engine.is_embedded() || modal.engine == EngineKind::LibSql, |col| {
-                    col.child(v_flex().gap_1().child(div().text_xs().child("File Path (or :memory:)")).child(Input::new(&modal.file_input).with_size(Size::Small)))
+                    col.child(
+                        v_flex()
+                            .gap_1()
+                            .child(field_label("Database File Path (or :memory:)"))
+                            .child(Input::new(&modal.file_input).with_size(Size::Small)),
+                    )
                 })
                 .child(
                     h_flex()
-                        .gap_3()
+                        .flex_wrap()
+                        .gap_2p5()
                         .items_center()
-                        .child(h_flex().gap_1().children(
-                            [
-                                EnvironmentTag::Local,
-                                EnvironmentTag::Development,
-                                EnvironmentTag::Staging,
-                                EnvironmentTag::Production,
-                            ]
-                            .into_iter()
-                            .map(|tag| {
-                                let active = modal.environment == tag;
-                                let b = Button::new(SharedString::from(format!("env-{}", tag.label())))
-                                    .with_size(Size::XSmall)
-                                    .label(tag.label());
-                                (if active { b.primary() } else { b.ghost() }).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if let Some(m) = &mut this.connection_modal {
-                                            m.environment = tag;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            }),
-                        ))
-                        .child(h_flex().gap_1().children(
-                            [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require]
-                                .into_iter()
-                                .map(|tls| {
-                                    let active = modal.tls_mode == tls;
-                                    let b = Button::new(SharedString::from(format!("tls-{}", tls.as_str())))
-                                        .with_size(Size::XSmall)
-                                        .label(format!("TLS: {}", tls.as_str()));
-                                    (if active { b } else { b.ghost() }).on_click(cx.listener(
-                                        move |this, _, _, cx| {
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .id("conn-env-group")
+                                .track_focus(&modal.env_focus)
+                                .p(px(2.0))
+                                .gap_0p5()
+                                .rounded(seg_r)
+                                .bg(theme.bg_base)
+                                .border_1()
+                                .border_color(if env_focused { theme.accent } else { theme.border })
+                                .children(
+                                    [
+                                        EnvironmentTag::Local,
+                                        EnvironmentTag::Development,
+                                        EnvironmentTag::Staging,
+                                        EnvironmentTag::Production,
+                                    ]
+                                    .into_iter()
+                                    .map(|tag| {
+                                        let active = modal.environment == tag;
+                                        let dot = environment_color(tag, theme);
+                                        h_flex()
+                                            .id(SharedString::from(format!("env-{}", tag.label())))
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded(r_xs(cx))
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                dot.opacity(0.20)
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                dot.opacity(0.75)
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| {
+                                                s.bg(if active { dot.opacity(0.24) } else { theme.bg_header })
+                                            })
+                                            .text_size(rems(0.72))
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(m) = &mut this.connection_modal {
+                                                    m.environment = tag;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(div().size(px(6.0)).rounded(r_pill(cx)).bg(dot))
+                                            .child(tag.label())
+                                    }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("conn-tls-group")
+                                .track_focus(&modal.tls_focus)
+                                .p(px(2.0))
+                                .gap_0p5()
+                                .items_center()
+                                .rounded(seg_r)
+                                .bg(theme.bg_base)
+                                .border_1()
+                                .border_color(if tls_focused { theme.accent } else { theme.border })
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .text_color(theme.text_muted)
+                                        .child(Icon::new(IconName::DbShield).size(px(13.0))),
+                                )
+                                .children(
+                                    [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require]
+                                        .into_iter()
+                                        .map(|tls| {
+                                            let active = modal.tls_mode == tls;
+                                            div()
+                                                .id(SharedString::from(format!("tls-{}", tls.as_str())))
+                                                .h(px(22.0))
+                                                .px_2()
+                                                .flex()
+                                                .items_center()
+                                                .rounded(r_xs(cx))
+                                                .cursor_pointer()
+                                                .bg(if active {
+                                                    theme.selection_bg
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    theme.selection_border
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(theme.bg_header))
+                                                .text_size(rems(0.72))
+                                                .font_weight(if active {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(if active {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_secondary
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(m) = &mut this.connection_modal {
+                                                        m.tls_mode = tls;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(tls.as_str())
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("conn-ro-group")
+                                .track_focus(&modal.ro_focus)
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded(seg_r)
+                                .bg(theme.bg_base)
+                                .border_1()
+                                .border_color(if ro_focused {
+                                    theme.accent
+                                } else if modal.read_only {
+                                    theme.warning.opacity(0.65)
+                                } else {
+                                    theme.border
+                                })
+                                .items_center()
+                                .child(
+                                    Switch::new("conn-ro-sw")
+                                        .with_size(Size::Small)
+                                        .checked(modal.read_only)
+                                        .label("Read-Only")
+                                        .on_click(cx.listener(|this, val, _, cx| {
                                             if let Some(m) = &mut this.connection_modal {
-                                                m.tls_mode = tls;
+                                                m.read_only = *val;
                                                 cx.notify();
                                             }
-                                        },
-                                    ))
-                                }),
-                        ))
-                        .child(Switch::new("conn-ro-sw").checked(modal.read_only).label("Read-Only").on_click(
-                            cx.listener(|this, val, _, cx| {
-                                if let Some(m) = &mut this.connection_modal {
-                                    m.read_only = *val;
-                                    cx.notify();
-                                }
-                            }),
-                        )),
+                                        })),
+                                ),
+                        ),
                 )
-                .when_some(modal.status_message.as_ref(), |col, msg| {
-                    col.child(div().text_xs().text_color(theme.warning).child(msg.clone()))
+                .when_some(modal.status.as_ref(), |col, (is_err, msg)| {
+                    let tone = if *is_err { theme.danger } else { theme.success };
+                    let icon = if *is_err {
+                        IconName::CircleX
+                    } else {
+                        IconName::CircleCheck
+                    };
+                    col.child(
+                        h_flex()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(r_sm(cx))
+                            .bg(tone.opacity(0.14))
+                            .border_1()
+                            .border_color(tone.opacity(0.5))
+                            .text_size(rems(0.76))
+                            .text_color(tone)
+                            .child(Icon::new(icon).size(px(14.0)))
+                            .child(msg.clone()),
+                    )
                 })
                 .child(
-                    h_flex().justify_end().gap_2().child(
-                        Button::new("save-and-connect")
-                            .primary()
-                            .with_size(Size::Small)
-                            .label("Save & Connect")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(m) = this.connection_modal.take() {
-                                    let profile = m.build_profile(cx);
-                                    let id = profile.id;
-                                    this.profiles.push(profile);
-                                    save_profiles(this.extensions.config_dir(), &this.profiles);
-                                    this.connect_profile(id, false, window, cx);
-                                }
-                            })),
-                    ),
+                    h_flex()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.65))
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(rems(0.72))
+                                .text_color(theme.text_muted)
+                                .child("Tab navigate · Enter save & connect · Esc cancel"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("cancel-conn-modal")
+                                        .outline()
+                                        .with_size(Size::Small)
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_all_modals(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .track_focus(&modal.save_focus)
+                                        .rounded(r_sm(cx))
+                                        .when(save_focused, |d| d.border_1().border_color(theme.accent))
+                                        .child(
+                                            Button::new("save-and-connect")
+                                                .primary()
+                                                .with_size(Size::Small)
+                                                .icon(IconName::Check)
+                                                .label("Save & Connect")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_connection_modal(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
                 ),
         ))
         .into_any_element()
@@ -8205,12 +9398,29 @@ impl DBSutraWorkspace {
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("Visual DDL Table Designer"))
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_color(engine_color(&modal.engine))
+                                        .child(Icon::new(engine_icon(&modal.engine)).size(px(15.0))),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .child("Visual DDL Table Designer"),
+                                ),
+                        )
                         .child(
                             Button::new("close-td-modal")
-                                .ghost()
+                                .outline()
                                 .with_size(Size::XSmall)
-                                .label("Close")
+                                .icon(IconName::Close)
+                                .label("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_all_modals(window, cx);
                                 })),
@@ -8244,8 +9454,9 @@ impl DBSutraWorkspace {
                                 ))
                                 .child(
                                     Button::new(SharedString::from(format!("rm-col-{i}")))
-                                        .ghost()
+                                        .outline()
                                         .with_size(Size::XSmall)
+                                        .icon(IconName::Minus)
                                         .label("Remove")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(m) = &mut this.table_designer_modal
@@ -8264,18 +9475,24 @@ impl DBSutraWorkspace {
                         .items_center()
                         .child(div().flex_1().child(Input::new(&modal.new_col_name_input).with_size(Size::Small)))
                         .child(div().w(px(140.0)).child(Input::new(&modal.new_col_type_input).with_size(Size::Small)))
-                        .child(Switch::new("td-pk-sw").checked(modal.new_col_pk).label("PK").on_click(
-                            cx.listener(|this, v, _, cx| {
-                                if let Some(m) = &mut this.table_designer_modal {
-                                    m.new_col_pk = *v;
-                                    cx.notify();
-                                }
-                            }),
-                        ))
+                        .child(
+                            Switch::new("td-pk-sw")
+                                .with_size(Size::Small)
+                                .checked(modal.new_col_pk)
+                                .label("PK")
+                                .on_click(cx.listener(|this, v, _, cx| {
+                                    if let Some(m) = &mut this.table_designer_modal {
+                                        m.new_col_pk = *v;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
                         .child(
                             Button::new("td-add-col")
+                                .outline()
                                 .with_size(Size::Small)
-                                .label("+ Column")
+                                .icon(IconName::Plus)
+                                .label("Column")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(m) = &mut this.table_designer_modal {
                                         m.add_column(window, cx);
@@ -8300,6 +9517,7 @@ impl DBSutraWorkspace {
                         Button::new("td-insert-sql")
                             .primary()
                             .with_size(Size::Small)
+                            .icon(IconName::Check)
                             .label("Open DDL in Console")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.table_designer_modal = None;
@@ -8349,8 +9567,9 @@ impl DBSutraWorkspace {
                         .gap_2()
                         .child(
                             Button::new("cancel-commit")
-                                .ghost()
+                                .outline()
                                 .with_size(Size::Small)
+                                .icon(IconName::Close)
                                 .label("Cancel")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.commit_diff_modal = None;
@@ -8361,6 +9580,7 @@ impl DBSutraWorkspace {
                             Button::new("confirm-commit")
                                 .primary()
                                 .with_size(Size::Small)
+                                .icon(IconName::Check)
                                 .label("Execute Transaction")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.execute_commit_statements(stmts_exec.clone(), window, cx);
@@ -8777,7 +9997,48 @@ fn diagnostic_sql_for(
             ))
         }
 
+        ("db_stats", EngineKind::MongoDb) => Some(r#"{"dbStats": 1}"#.to_string()),
+        ("server_status", EngineKind::MongoDb) => Some(r#"{"serverStatus": 1}"#.to_string()),
+        ("host_info", EngineKind::MongoDb) => Some(r#"{"hostInfo": 1}"#.to_string()),
+        ("roles", EngineKind::MongoDb) => Some(r#"{"usersInfo": 1}"#.to_string()),
+        ("roles", EngineKind::SqlServer) => {
+            Some("SELECT name, type_desc, is_disabled FROM sys.server_principals ORDER BY name;".to_string())
+        }
+        ("keyspace_stats", EngineKind::Redis | EngineKind::Valkey) => Some("INFO keyspace".to_string()),
+        ("memory_stats", EngineKind::Redis | EngineKind::Valkey) => Some("MEMORY STATS".to_string()),
+        ("slowlog", EngineKind::Redis | EngineKind::Valkey) => Some("SLOWLOG GET 25".to_string()),
+
         _ => None,
+    }
+}
+
+fn redis_key_type_color(ktype: &str, theme: &ResolvedDBSutraTheme) -> gpui::Hsla {
+    match ktype.trim().to_ascii_uppercase().as_str() {
+        "STRING" => hex_hsla("#22D3EE"),
+        "HASH" => hex_hsla("#10B981"),
+        "LIST" => hex_hsla("#F59E0B"),
+        "SET" => hex_hsla("#8B5CF6"),
+        "ZSET" => hex_hsla("#EC4899"),
+        "STREAM" => hex_hsla("#3B82F6"),
+        "JSON" | "REJSON-RL" => hex_hsla("#A855F7"),
+        _ => theme.accent,
+    }
+}
+
+fn redis_inspect_query(key: &str, ktype: &str) -> String {
+    let quoted = if key.contains(' ') || key.contains('"') {
+        format!("\"{}\"", key.replace('"', "\\\""))
+    } else {
+        key.to_string()
+    };
+    match ktype.trim().to_ascii_uppercase().as_str() {
+        "HASH" => format!("HGETALL {quoted}"),
+        "LIST" => format!("LRANGE {quoted} 0 100"),
+        "SET" => format!("SMEMBERS {quoted}"),
+        "ZSET" => format!("ZRANGE {quoted} 0 100 WITHSCORES"),
+        "STREAM" => format!("XRANGE {quoted} - + COUNT 50"),
+        "JSON" | "REJSON-RL" => format!("JSON.GET {quoted}"),
+        _ => format!("GET {quoted}"),
     }
 }
 
@@ -8891,5 +10152,24 @@ mod tests {
             ),
             Some("\"customer_id\" IN (42, 7)".to_string())
         );
+    }
+
+    #[test]
+    fn mongo_and_redis_diagnostics_and_key_inspect_queries_are_native() {
+        assert_eq!(
+            diagnostic_sql_for(&EngineKind::MongoDb, "db_stats", Some("app"), None).as_deref(),
+            Some(r#"{"dbStats": 1}"#)
+        );
+        assert_eq!(
+            diagnostic_sql_for(&EngineKind::MongoDb, "roles", None, None).as_deref(),
+            Some(r#"{"usersInfo": 1}"#)
+        );
+        assert_eq!(
+            diagnostic_sql_for(&EngineKind::Valkey, "memory_stats", None, None).as_deref(),
+            Some("MEMORY STATS")
+        );
+        assert_eq!(redis_inspect_query("user:42", "HASH"), "HGETALL user:42");
+        assert_eq!(redis_inspect_query("queue:jobs", "LIST"), "LRANGE queue:jobs 0 100");
+        assert_eq!(redis_inspect_query("my key", "STRING"), "GET \"my key\"");
     }
 }

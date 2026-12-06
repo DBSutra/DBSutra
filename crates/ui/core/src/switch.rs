@@ -127,8 +127,9 @@ impl RenderOnce for Switch {
         div().refine_style(&self.style).child(
             h_flex()
                 .id(self.id.clone())
-                .gap_2()
-                .items_start()
+                .gap_1p5()
+                .items_center()
+                .when(!self.disabled, |this| this.cursor_pointer())
                 .when(self.label_side.is_left(), |this| this.flex_row_reverse())
                 .child(
                     // Switch Bar
@@ -191,12 +192,17 @@ impl RenderOnce for Switch {
                         ),
                 )
                 .when_some(self.label, |this, label| {
-                    this.child(div().line_height(bg_height).child(label).map(
-                        |this| match self.size {
-                            Size::XSmall | Size::Small => this.text_sm(),
-                            _ => this.text_base(),
-                        },
-                    ))
+                    this.child(
+                        div()
+                            .font_family(cx.theme().font_family.clone())
+                            .line_height(bg_height)
+                            .child(label)
+                            .map(|this| match self.size {
+                                Size::XSmall | Size::Small => this.text_xs(),
+                                Size::Medium => this.text_sm(),
+                                _ => this.text_base(),
+                            }),
+                    )
                 })
                 .when_some(
                     on_click

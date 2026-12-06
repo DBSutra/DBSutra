@@ -97,6 +97,38 @@ impl EngineKind {
         }
     }
 
+    pub fn accent_hex(&self) -> &'static str {
+        match self {
+            EngineKind::PostgreSql => "#336791",
+            EngineKind::MySql => "#00758F",
+            EngineKind::MariaDb => "#C0765A",
+            EngineKind::Sqlite => "#3B9ED8",
+            EngineKind::LibSql => "#14B8A6",
+            EngineKind::DuckDb => "#EAB308",
+            EngineKind::MongoDb => "#10B981",
+            EngineKind::Redis => "#EF4444",
+            EngineKind::Valkey => "#6366F1",
+            EngineKind::ClickHouse => "#F59E0B",
+            EngineKind::SqlServer => "#DC2626",
+            EngineKind::External(_) => "#8B5CF6",
+        }
+    }
+
+    pub fn object_collection_term(&self) -> &'static str {
+        match self {
+            EngineKind::MongoDb => "Collections",
+            EngineKind::Redis | EngineKind::Valkey => "Keyspaces",
+            _ => "Tables",
+        }
+    }
+
+    pub fn explorer_uses_schemas(&self) -> bool {
+        matches!(
+            self,
+            EngineKind::PostgreSql | EngineKind::DuckDb | EngineKind::SqlServer
+        )
+    }
+
     pub fn default_port(&self) -> Option<u16> {
         match self {
             EngineKind::Sqlite | EngineKind::DuckDb => None,

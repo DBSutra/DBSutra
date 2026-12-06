@@ -433,11 +433,14 @@ impl TabPanel {
             "can not allows add `StackPanel` to `TabPanel`"
         );
 
-        if self
-            .panels
-            .iter()
-            .any(|p| p.view().entity_id() == panel.view().entity_id())
-        {
+        let new_name = panel.panel_name(cx);
+        if let Some(existing_ix) = self.panels.iter().position(|p| {
+            p.view().entity_id() == panel.view().entity_id()
+                || (!new_name.is_empty() && p.panel_name(cx) == new_name)
+        }) {
+            if active {
+                self.set_active_ix(existing_ix, window, cx);
+            }
             return;
         }
 
@@ -482,14 +485,16 @@ impl TabPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .panels
-            .iter()
-            .any(|p| p.view().entity_id() == panel.view().entity_id())
-        {
+        let new_name = panel.panel_name(cx);
+        if let Some(existing_ix) = self.panels.iter().position(|p| {
+            p.view().entity_id() == panel.view().entity_id()
+                || (!new_name.is_empty() && p.panel_name(cx) == new_name)
+        }) {
+            self.set_active_ix(existing_ix, window, cx);
             return;
         }
 
+        let ix = ix.min(self.panels.len());
         panel.on_added_to(cx.entity().downgrade(), window, cx);
         self.panels.insert(ix, panel);
         self.set_active_ix(ix, window, cx);
@@ -793,7 +798,7 @@ impl TabPanel {
             }
 
             let title_style = panel.title_style(cx);
-            let bar_r = cx.theme().panel_radius.min(px(12.));
+            let bar_r = cx.theme().panel_radius.max(px(0.));
 
             return h_flex()
                 .justify_between()
@@ -978,6 +983,7 @@ impl TabPanel {
                                 })
                                 .on_drop(cx.listener(
                                     move |this, drag: &DragPanel, window, cx| {
+                                        cx.stop_propagation();
                                         this.will_split_placement = None;
                                         this.on_drop(drag, Some(ix), true, window, cx)
                                     },
@@ -1005,10 +1011,11 @@ impl TabPanel {
                         })
                         .on_drop(cx.listener(
                             move |this, drag: &DragPanel, window, cx| {
+                                cx.stop_propagation();
                                 this.will_split_placement = None;
 
                                 let ix = if drag.tab_panel == view {
-                                    Some(tabs_count - 1)
+                                    Some(tabs_count.saturating_sub(1))
                                 } else {
                                     None
                                 };
@@ -1021,6 +1028,7 @@ impl TabPanel {
                         })
                         .on_drop(cx.listener(
                             move |this, drag: &DragTabGroup, window, cx| {
+                                cx.stop_propagation();
                                 this.will_split_placement = None;
                                 this.on_drop_group(drag, window, cx)
                             },
@@ -1065,6 +1073,8 @@ impl TabPanel {
         v_flex()
             .id("active-panel")
             .flex_1()
+            .min_h_0()
+            .min_w_0()
             .bg(cx.theme().background)
             .rounded_bl(body_r)
             .rounded_br(body_r)
@@ -1078,6 +1088,8 @@ impl TabPanel {
                     .rounded_bl(body_r)
                     .rounded_br(body_r)
                     .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .child(
                         active_panel
                             .view()
@@ -1229,15 +1241,21 @@ impl TabPanel {
         let panel = drag.panel.clone();
         let is_same_tab = drag.tab_panel == cx.entity();
 
-        // If target is same tab, and it is only one panel, do nothing.
-        if is_same_tab && ix.is_none() {
-            if self.will_split_placement.is_none() {
+        // If target is same tab, avoid redundant detach/insert on self-drop or single-panel drops.
+        if is_same_tab && self.will_split_placement.is_none() {
+            let current_ix = self
+                .panels
+                .iter()
+                .position(|p| p.view().entity_id() == panel.view().entity_id());
+            if ix.is_none() || ix == current_ix {
+                self.drag_hover_kind = None;
                 return;
-            } else {
-                if self.panels.len() == 1 {
-                    return;
-                }
             }
+        }
+        if is_same_tab && ix.is_none() && self.panels.len() == 1 {
+            self.will_split_placement = None;
+            self.drag_hover_kind = None;
+            return;
         }
 
         // Here is looks like remove_panel on a same item, but it difference.

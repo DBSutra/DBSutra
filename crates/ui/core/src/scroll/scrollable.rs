@@ -121,9 +121,13 @@ where
         let style = self.element.style().clone();
         *self.element.style() = StyleRefinement::default();
 
+        let is_flex_fill = style.flex_grow.is_some();
         div()
             .id(self.id)
-            .size_full()
+            .w_full()
+            .min_h_0()
+            .min_w_0()
+            .when(!is_flex_fill, |this| this.size_full())
             .refine_style(&style)
             .relative()
             .child(
@@ -131,6 +135,8 @@ where
                     .id("scroll-area")
                     .flex()
                     .size_full()
+                    .min_h_0()
+                    .min_w_0()
                     .track_scroll(&scroll_handle)
                     .map(|this| match self.axis {
                         ScrollbarAxis::Vertical => this.flex_col().overflow_y_scroll(),
