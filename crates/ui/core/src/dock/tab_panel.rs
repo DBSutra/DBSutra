@@ -793,7 +793,7 @@ impl TabPanel {
             }
 
             let title_style = panel.title_style(cx);
-            let bar_r = cx.theme().panel_radius.min(px(12.));
+            let bar_r = cx.theme().panel_radius.max(px(0.));
 
             return h_flex()
                 .justify_between()

@@ -1,15 +1,17 @@
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, App, Corner, Div, Edges, ElementId,
-    InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, ScrollHandle, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
+    AnyElement, App, Corner, Div, Edges, ElementId, InteractiveElement, IntoElement, ParentElement,
+    Pixels, RenderOnce, ScrollHandle, Stateful, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::rc::Rc;
 
+use super::chrome::{self, ActiveTabChromeState, SharedChromeState};
 use super::{Tab, TabVariant};
 use crate::button::{Button, ButtonVariants as _};
 use crate::menu::{DropdownMenu as _, PopupMenuItem};
-use crate::{h_flex, ActiveTheme, IconName, Selectable, Sizable, Size, StyledExt};
+use crate::{ActiveTheme, IconName, Selectable, Sizable, Size, StyledExt, h_flex};
 
 /// A TabBar element that contains multiple [`Tab`] items.
 #[derive(IntoElement)]
@@ -211,13 +213,11 @@ impl RenderOnce for TabBar {
         let on_click = self.on_click.clone();
         let is_browser_bar = self.variant == TabVariant::Tab;
         let bar_height = self.variant.height(self.size);
-        let bar_r = cx.theme().panel_radius.min(px(12.));
-        let flare_r = if is_browser_bar && cx.theme().radius > px(0.1) {
-            cx.theme().radius.min(px(8.))
-        } else {
-            px(0.)
-        };
-        let active_bg = cx.theme().tab_active;
+        let bar_r = cx.theme().panel_radius.max(px(0.));
+        let flare_r = px(chrome::compute_flare_radius(
+            f32::from(cx.theme().radius),
+            f32::from(bar_height),
+        ));
         let tabs: Vec<(bool, Tab)> = self
             .children
             .into_iter()
@@ -229,10 +229,67 @@ impl RenderOnce for TabBar {
             .collect();
         let tab_count = tabs.len();
         let selected_flags: Vec<bool> = tabs.iter().map(|(sel, _)| *sel).collect();
-        let last_selected = tab_count > 0 && selected_flags[tab_count - 1];
         let has_prefix = self.prefix.is_some();
+        let has_menu = self.menu;
+        let has_suffix = self.suffix.is_some();
         let border_col = cx.theme().border;
-        let has_trailing_space = is_browser_bar || self.suffix.is_some() || self.menu;
+        let theme_radius = cx.theme().radius;
+        let panel_radius = cx.theme().panel_radius;
+        let panel_gap = cx.theme().panel_gap;
+        let tab_active_col = cx.theme().tab_active;
+        let has_trailing_space = is_browser_bar || has_suffix || has_menu;
+        let chrome_state: Option<SharedChromeState> = if is_browser_bar {
+            Some(Rc::new(Cell::new(ActiveTabChromeState::default())))
+        } else {
+            None
+        };
+        let tabs_scroll = h_flex()
+            .id("tabs")
+            .flex_1()
+            .min_w_0()
+            .when(is_browser_bar, |d| {
+                d.h_full()
+                    .items_end()
+                    .when(has_prefix && flare_r > px(0.5), |d| d.pl(flare_r))
+            })
+            .overflow_x_scroll()
+            .when_some(self.scroll_handle, |this, scroll_handle| {
+                this.track_scroll(&scroll_handle)
+            })
+            .gap(gap)
+            .children(tabs.into_iter().enumerate().map(|(ix, (is_sel, child))| {
+                item_labels.push((child.label.clone(), child.disabled));
+                let prev_sel = ix > 0 && selected_flags[ix - 1];
+                let next_sel = ix + 1 < tab_count && selected_flags[ix + 1];
+                let show_pipe = is_browser_bar && !is_sel && ix + 1 < tab_count && !next_sel;
+                let tab_el = child
+                    .id(ix)
+                    .mt(self.tab_item_top_offset)
+                    .with_variant(self.variant)
+                    .with_size(self.size)
+                    .first_tab(ix == 0 && !has_prefix)
+                    .prev_selected(prev_sel)
+                    .next_selected(next_sel)
+                    .show_separator_pipe(show_pipe)
+                    .when_some(chrome_state.clone(), |this, state| this.chrome_state(state))
+                    .when_some(selected_index, |this, selected_ix| {
+                        this.selected(selected_ix == ix)
+                    })
+                    .when_some(self.on_click.clone(), move |this, on_click| {
+                        this.on_click(move |_, window, cx| on_click(&ix, window, cx))
+                    });
+                tab_el.into_any_element()
+            }))
+            .when(has_trailing_space, |this| {
+                this.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .flex_1()
+                        .when(is_browser_bar && flare_r > px(0.5), |d| d.min_w(flare_r))
+                        .child(self.last_empty_space),
+                )
+            });
 
         self.base
             .group("tab-bar")
@@ -281,83 +338,51 @@ impl RenderOnce for TabBar {
                     this.child(prefix)
                 }
             })
-            .child(
-                h_flex()
-                    .id("tabs")
-                    .flex_1()
-                    .when(is_browser_bar, |d| d.h_full().items_end())
-                    .overflow_x_scroll()
-                    .when_some(self.scroll_handle, |this, scroll_handle| {
-                        this.track_scroll(&scroll_handle)
-                    })
-                    .gap(gap)
-                    .children(tabs.into_iter().enumerate().map(|(ix, (is_sel, child))| {
-                        item_labels.push((child.label.clone(), child.disabled));
-                        let show_pipe = is_browser_bar
-                            && !is_sel
-                            && ix + 1 < tab_count
-                            && !selected_flags[ix + 1];
-                        let prev_selected = is_browser_bar && ix > 0 && selected_flags[ix - 1];
-                        let has_next_sibling = ix + 1 < tab_count || has_trailing_space;
-                        let tab_el = child
-                            .id(ix)
-                            .mt(self.tab_item_top_offset)
-                            .with_variant(self.variant)
-                            .with_size(self.size)
-                            .first_tab(ix == 0 && !has_prefix)
-                            .draw_self_right_flare(!has_next_sibling)
-                            .when_some(selected_index, |this, selected_ix| {
-                                this.selected(selected_ix == ix)
-                            })
-                            .when_some(self.on_click.clone(), move |this, on_click| {
-                                this.on_click(move |_, window, cx| on_click(&ix, window, cx))
-                            });
-                        if show_pipe || (prev_selected && flare_r > px(0.5)) {
-                            h_flex()
-                                .relative()
-                                .flex_shrink_0()
-                                .h_full()
-                                .items_center()
-                                .child(tab_el)
-                                .when(prev_selected && flare_r > px(0.5), |row| {
-                                    row.child(super::tab_flare_corner_on_next(flare_r, active_bg, border_col))
-                                })
-                                .when(show_pipe, |row| {
-                                    row.child(
-                                        h_flex()
-                                            .h_full()
-                                            .items_center()
-                                            .bg(bg)
-                                            .border_b_1()
-                                            .border_color(cx.theme().border)
-                                            .px(px(1.))
-                                            .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border)),
-                                    )
-                                })
-                                .into_any_element()
-                        } else {
-                            tab_el.into_any_element()
-                        }
-                    }))
-                    .when(has_trailing_space, |this| {
-                        this.child(
-                            div()
-                                .relative()
-                                .h_full()
-                                .flex_1()
-                                .when(is_browser_bar, |d| {
-                                    d.bg(bg)
-                                        .when(self.suffix.is_none() && !self.menu, |d| d.rounded_tr(bar_r))
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                })
-                                .child(self.last_empty_space)
-                                .when(last_selected && flare_r > px(0.5), |d| {
-                                    d.child(super::tab_flare_corner_on_next(flare_r, active_bg, border_col))
-                                }),
-                        )
-                    }),
-            )
+            .map(|this| {
+                if let Some(paint_state) = chrome_state {
+                    let prepaint_state = paint_state.clone();
+                    let round_bar_tl = !has_prefix;
+                    let round_bar_tr = !has_menu && !has_suffix;
+                    this.child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        let mut current = prepaint_state.get();
+                                        current.viewport = Some(bounds);
+                                        prepaint_state.set(current);
+                                    },
+                                    move |bounds, _, window, _| {
+                                        chrome::paint_browser_tab_bar_chrome(
+                                            bounds,
+                                            paint_state.get(),
+                                            round_bar_tl,
+                                            round_bar_tr,
+                                            bg,
+                                            tab_active_col,
+                                            border_col,
+                                            theme_radius,
+                                            panel_radius,
+                                            panel_gap,
+                                            window,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(tabs_scroll),
+                    )
+                } else {
+                    this.child(tabs_scroll)
+                }
+            })
             .when(self.menu, |this| {
                 this.child(
                     div()
@@ -365,7 +390,10 @@ impl RenderOnce for TabBar {
                         .flex()
                         .items_center()
                         .when(is_browser_bar, |d| {
-                            d.bg(bg).border_b_1().border_color(cx.theme().border)
+                            d.bg(bg)
+                                .when(!has_suffix, |d| d.rounded_tr(bar_r))
+                                .border_b_1()
+                                .border_color(cx.theme().border)
                         })
                         .child(
                             Button::new("more")
